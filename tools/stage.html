@@ -1,0 +1,27 @@
+<!doctype html>
+<meta charset="utf-8" />
+<title>Stage</title>
+<!-- A bench for looking at the board without a server. Not part of the build. -->
+<style>
+  body { margin: 0; background: #000; }
+  ludo-board { position: fixed; inset: 0; }
+  canvas { display: block; }
+</style>
+<body></body>
+<script type="module">
+  import "@fontsource/baloo-2/latin-800.css";
+  import "/client/board/element.ts";
+  const q = new URLSearchParams(location.search);
+  const el = document.createElement("ludo-board");
+  for (const [k, d] of [["top", 70], ["bottom", 190], ["left", 4], ["right", 4]]) el.style.setProperty(`--board-${k}`, q.get(k) ?? d);
+  const base = { seq: 0, events: [], colors: ["red", "green", "yellow", "blue"], turn: 0, dice: 5, playing: true,
+    pawns: [[3, -1, 20, 56], [-1, 12, 30, 4], [56, 12, -1, 53], [0, -1, 17, 41]] };
+  window.props = { key: "x", positions: [base], view: "red", seat: 0, actions: { roll: false, options: [] }, speed: 1, showcase: q.has("showcase"),
+    dolls: [{ face: "dadaji", look: "haathi" }, { face: "nani", look: "gumbad" }, { face: "chacha", look: "mukut" }, { face: "bua", look: "classic" }],
+    die: q.get("die") ?? "ivory", hall: q.get("hall") ?? "diya" };
+  window.moments = [];
+  el.addEventListener("moment", (e) => window.moments.push(e.detail));
+  window.set = (patch) => { Object.assign(window.props, patch); el.board = window.props; };
+  document.body.append(el);
+  set({});
+</script>

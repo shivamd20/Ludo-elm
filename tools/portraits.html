@@ -1,0 +1,54 @@
+<!doctype html>
+<meta charset="utf-8" />
+<title>Portraits</title>
+<!-- Draws the pictures in public/family and public/treasure from the same models as the game. Run tools/portraits.mjs. -->
+<body></body>
+<script type="module">
+  import * as THREE from "three";
+  import { RoomEnvironment } from "three/examples/jsm/environments/RoomEnvironment.js";
+  import { Doll } from "/client/board/dolls.ts";
+  import { dieMaterials, FACE_UP, makeDie, pawnMesh } from "/client/board/pieces.ts";
+
+  const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true, preserveDrawingBuffer: true });
+  renderer.setSize(384, 384);
+  renderer.toneMapping = THREE.ACESFilmicToneMapping;
+  const scene = new THREE.Scene();
+  scene.environment = new THREE.PMREMGenerator(renderer).fromScene(new RoomEnvironment(), 0.04).texture;
+  scene.environmentIntensity = 0.55;
+  const key = new THREE.DirectionalLight(0xffe6c4, 2.8);
+  key.position.set(-4, 6, 8);
+  scene.add(key);
+  const camera = new THREE.PerspectiveCamera(20, 1, 0.1, 100);
+
+  function shoot(object, look, distance, height) {
+    scene.add(object);
+    camera.position.set(0, look + height, distance);
+    camera.lookAt(0, look, 0);
+    renderer.render(scene, camera);
+    scene.remove(object);
+    return renderer.domElement.toDataURL("image/webp", 0.9);
+  }
+
+  const out = {};
+  for (const [face, color] of [["dadaji", "red"], ["nani", "green"], ["chacha", "yellow"], ["bua", "blue"]]) {
+    const doll = new Doll(face, color);
+    for (const mood of ["calm", "happy"]) {
+      doll.feel(mood, 1e6);
+      doll.update(1e-6, true);
+      doll.group.rotation.y = 0.12;
+      out[`family/${face}${mood === "happy" ? "-happy" : ""}`] = shoot(doll.group, face === "chacha" ? 3.75 : 3.6, 11.6, 0.5);
+    }
+  }
+  for (const set of ["classic", "gumbad", "haathi", "mukut"]) {
+    const pawn = pawnMesh("red", set);
+    pawn.rotation.y = -0.6;
+    out[`treasure/pawn-${set}`] = shoot(pawn, 0.72, 5.2, 1.6);
+  }
+  for (const set of ["ivory", "chandan", "ebony"]) {
+    const die = makeDie();
+    die.material = dieMaterials(set);
+    die.quaternion.copy(new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 1, 0), 0.55)).multiply(FACE_UP[6]);
+    out[`treasure/die-${set}`] = shoot(die, 0, 7.4, 4);
+  }
+  window.pictures = out;
+</script>
