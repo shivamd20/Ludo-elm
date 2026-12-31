@@ -153,52 +153,84 @@ linesFor w face cue =
             ]
 
         ( RolledSix, Dadaji ) ->
-            [ w "छक्का! हाथों में अब भी दम है।" "A six! These hands still have it." ]
+            [ w "छक्का! हाथों में अब भी दम है।" "A six! These hands still have it."
+            , w "छक्का! यह होता है अभ्यास!" "A six! That is what practice does!"
+            ]
 
         ( RolledSix, Nani ) ->
-            [ w "छक्का! देखा, आशीर्वाद का असर!" "A six! See, blessings work!" ]
+            [ w "छक्का! देखा, आशीर्वाद का असर!" "A six! See, blessings work!"
+            , w "आ गया मेरा छक्का! लड्डू खिलाऊँगी!" "There is my six! Laddoos for all!"
+            ]
 
         ( RolledSix, Chacha ) ->
-            [ w "छक्का! गेंद मैदान के बाहर!" "Six! Right out of the ground!" ]
+            [ w "छक्का! गेंद मैदान के बाहर!" "Six! Right out of the ground!"
+            , w "छक्का! आज तो किस्मत अपनी है!" "A six! Luck is with me today!"
+            ]
 
         ( RolledSix, Bua ) ->
-            [ w "छक्का! अब देखो मेरी रफ़्तार!" "A six! Now watch me go!" ]
+            [ w "छक्का! अब देखो मेरी रफ़्तार!" "A six! Now watch me go!"
+            , w "छक्का! मुझे तो पता ही था!" "A six! I just knew it!"
+            ]
 
         ( ReachedHome, Dadaji ) ->
-            [ w "धीरे-धीरे ही सही, घर पहुँच गए।" "Slowly but surely, home at last." ]
+            [ w "धीरे-धीरे ही सही, घर पहुँच गए।" "Slowly but surely, home at last."
+            , w "घर जैसा सुख कहीं नहीं!" "No place like home!"
+            ]
 
         ( ReachedHome, Nani ) ->
-            [ w "घर आ गया मेरा लाल!" "My darling is home!" ]
+            [ w "घर आ गया मेरा लाल!" "My darling is home!"
+            , w "चलो, एक तो घर पहुँचा!" "There, one safely home!"
+            ]
 
         ( ReachedHome, Chacha ) ->
-            [ w "पहुँच गए! मिठाई लाओ!" "We made it! Bring the sweets!" ]
+            [ w "पहुँच गए! मिठाई लाओ!" "We made it! Bring the sweets!"
+            , w "देखा? सीधे घर!" "See that? Straight home!"
+            ]
 
         ( ReachedHome, Bua ) ->
-            [ w "सबसे तेज़ कौन? मैं!" "Who is the fastest? Me!" ]
+            [ w "सबसे तेज़ कौन? मैं!" "Who is the fastest? Me!"
+            , w "लो, मैं तो पहुँच गई!" "There, I am home!"
+            ]
 
         ( Hurry, Dadaji ) ->
-            [ w "आराम से सोचिए, पर चलिए तो सही!" "Think it over, but do play!" ]
+            [ w "आराम से सोचिए, पर चलिए तो सही!" "Think it over, but do play!"
+            , w "सब आपका इंतज़ार कर रहे हैं!" "Everyone is waiting for you!"
+            ]
 
         ( Hurry, Nani ) ->
-            [ w "आपकी बारी है। चाय बाद में!" "It is your turn. Tea can wait!" ]
+            [ w "आपकी बारी है। चाय बाद में!" "It is your turn. Tea can wait!"
+            , w "खेलिए, मैं देख रही हूँ!" "Go on, I am watching!"
+            ]
 
         ( Hurry, Chacha ) ->
-            [ w "अरे भाई, जल्दी कीजिए!" "Come on, hurry up!" ]
+            [ w "अरे भाई, जल्दी कीजिए!" "Come on, hurry up!"
+            , w "पासा ठंडा हो रहा है!" "The die is getting cold!"
+            ]
 
         ( Hurry, Bua ) ->
-            [ w "सो गए क्या?" "Have you fallen asleep?" ]
+            [ w "सो गए क्या?" "Have you fallen asleep?"
+            , w "इतना क्या सोचना?" "Why think so long?"
+            ]
 
         ( Praise, Dadaji ) ->
-            [ w "वाह! क्या चाल है!" "Bravo! What a move!" ]
+            [ w "वाह! क्या चाल है!" "Bravo! What a move!"
+            , w "बहुत अच्छे! जीते रहो!" "Very good! Bless you!"
+            ]
 
         ( Praise, Nani ) ->
-            [ w "शाबाश! बहुत बढ़िया!" "Well done! Lovely!" ]
+            [ w "शाबाश! बहुत बढ़िया!" "Well done! Lovely!"
+            , w "नज़र न लग जाए!" "May no evil eye fall on you!"
+            ]
 
         ( Praise, Chacha ) ->
-            [ w "अरे वाह! आप तो उस्ताद निकले!" "Look at that! You are a master!" ]
+            [ w "अरे वाह! आप तो उस्ताद निकले!" "Look at that! You are a master!"
+            , w "कमाल कर दिया आपने!" "You did wonders there!"
+            ]
 
         ( Praise, Bua ) ->
-            [ w "वाह! मान गए आपको!" "Wow! I am impressed!" ]
+            [ w "वाह! मान गए आपको!" "Wow! I am impressed!"
+            , w "ठीक है, यह अच्छा था!" "All right, that was good!"
+            ]
 
         ( Won, Dadaji ) ->
             [ w "देखा? आज भी हम ही उस्ताद हैं!" "See? I am still the master!" ]

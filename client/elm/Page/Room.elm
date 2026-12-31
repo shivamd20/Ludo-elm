@@ -41,6 +41,9 @@ type alias Model =
     -- stay around until the board has caught up.
     , history : List Room
     , settled : Int
+
+    -- The last position this player was told is theirs to play.
+    , announced : Int
     , pending : Bool
     , reactions : List Reaction
 
@@ -48,6 +51,10 @@ type alias Model =
     , bubble : Maybe Bubble
     , shout : Maybe Shout
     , count : Int
+
+    -- Lines said and slow turns so far, so that nobody repeats themselves or nags.
+    , lines : Int
+    , waits : Int
     , reacting : Bool
     , leaving : Bool
     , copied : Bool
@@ -107,11 +114,14 @@ init code =
       , link = Checking
       , history = []
       , settled = -1
+      , announced = -1
       , pending = False
       , reactions = []
       , bubble = Nothing
       , shout = Nothing
       , count = 0
+      , lines = 0
+      , waits = 0
       , reacting = False
       , leaving = False
       , copied = False
@@ -372,7 +382,15 @@ update key session msg model =
                 same ( model, Cmd.none )
 
         Waited seq ->
-            same (hurry session seq model)
+            -- Taking your time is fine: only every third slow turn gets a remark.
+            if (action model == MustWait) || Maybe.map .seq (latest model) /= Just seq then
+                same ( model, Cmd.none )
+
+            else if modBy 3 model.waits == 0 then
+                same (hurry session { model | waits = model.waits + 1 })
+
+            else
+                same ( { model | waits = model.waits + 1 }, Cmd.none )
 
         PressedBack ->
             case latest model of
@@ -517,65 +535,55 @@ ready session model =
         say =
             Session.speak session { who = Nothing, after = True }
     in
-    case action model of
-        MayRoll ->
-            ( model
-            , Cmd.batch
-                [ say
-                    (if session.rolls < 3 then
-                        pick session.lang "आपकी बारी है। पासा फेंकिए।" "Your turn. Roll the die."
+    if seq == model.announced then
+        ( model, Cmd.none )
 
-                     else
-                        pick session.lang "आपकी बारी" "Your turn"
-                    )
-                , later 9000 (Waited seq)
-                ]
-            )
+    else
+        case action model of
+            MayRoll ->
+                ( { model | announced = seq }
+                , Cmd.batch
+                    [ say
+                        (if session.rolls < 3 then
+                            pick session.lang "आपकी बारी है। पासा फेंकिए।" "Your turn. Roll the die."
 
-        MayMove _ ->
-            ( model
-            , Cmd.batch
-                [ if session.choices < 2 then
-                    say (pick session.lang "जिस मोहरे को चलाना है, उसे छुइए।" "Touch the pawn you want to move.")
+                         else
+                            pick session.lang "आपकी बारी" "Your turn"
+                        )
+                    , later 9000 (Waited seq)
+                    ]
+                )
 
-                  else
-                    Cmd.none
-                , later 9000 (Waited seq)
-                ]
-            )
+            MayMove _ ->
+                ( { model | announced = seq }
+                , Cmd.batch
+                    [ if session.choices < 2 then
+                        say (pick session.lang "जिस मोहरे को चलाना है, उसे छुइए।" "Touch the pawn you want to move.")
 
-        MustWait ->
-            ( model, Cmd.none )
+                      else
+                        Cmd.none
+                    , later 9000 (Waited seq)
+                    ]
+                )
+
+            MustWait ->
+                ( model, Cmd.none )
 
 
 {-| Halfway through a turn, someone gets impatient.
 -}
-hurry : Session -> Int -> Model -> ( Model, Cmd Msg )
-hurry session seq model =
-    case ( action model, latest model ) of
-        ( MustWait, _ ) ->
-            ( model, Cmd.none )
+hurry : Session -> Model -> ( Model, Cmd Msg )
+hurry session model =
+    let
+        some =
+            latest model |> Maybe.map relatives |> Maybe.withDefault []
+    in
+    case some |> List.drop (modBy (max 1 (List.length some)) (model.waits // 3)) |> List.head of
+        Just ( i, face ) ->
+            line session i face Hurry model
 
-        ( _, Just room ) ->
-            if room.seq /= seq then
-                ( model, Cmd.none )
-
-            else
-                case relatives room of
-                    [] ->
-                        ( model
-                        , Session.speak session { who = Nothing, after = True } (pick session.lang "आपकी बारी है" "It is your turn")
-                        )
-
-                    some ->
-                        some
-                            |> List.drop (modBy (List.length some) model.count)
-                            |> List.head
-                            |> Maybe.map (\( i, face ) -> line session i face Hurry model)
-                            |> Maybe.withDefault ( model, Cmd.none )
-
-        _ ->
-            ( model, Cmd.none )
+        Nothing ->
+            ( model, Session.speak session { who = Nothing, after = True } (pick session.lang "आपकी बारी है" "It is your turn") )
 
 
 {-| Computer players at the table.
@@ -747,10 +755,10 @@ line : Session -> Int -> Face -> Cue -> Model -> ( Model, Cmd Msg )
 line session seat face cue model =
     let
         words =
-            Family.says session.lang face cue model.count
+            Family.says session.lang face cue model.lines
 
         ( next, cmd ) =
-            utter seat words model
+            utter seat words { model | lines = model.lines + 1 }
     in
     ( next, Cmd.batch [ cmd, Session.speak session { who = Just face, after = False } words ] )
 

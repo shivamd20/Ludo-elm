@@ -270,6 +270,8 @@ export class BoardScene {
       this.seq = -1;
       this.queue = [];
       this.abandon();
+      // Sweep up after the last game.
+      this.petals.forEach((c) => (c.age = c.life));
     }
     for (const p of positions) {
       if (p.seq <= this.seq) continue;
