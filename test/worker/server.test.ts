@@ -87,6 +87,15 @@ async function started() {
 }
 
 describe("rooms", () => {
+  it("falls back to known characters and pawn sets", async () => {
+    const code = await newRoom();
+    const t = token();
+    const c = await Client.open(`/api/rooms/${code}/ws`, t);
+    c.send({ t: "join", token: t, name: "Asha", face: "<script>", look: "haathi" });
+    await c.until(() => c.state);
+    expect(c.state.seats[0]).toMatchObject({ face: "dadaji", look: "haathi", computer: false });
+  });
+
   it("rejects bad sizes, bad codes and unknown rooms", async () => {
     const bad = await app.fetch(`${BASE}/api/rooms`, { method: "POST", body: JSON.stringify({ size: 9 }) });
     expect(bad.status).toBe(400);
@@ -172,6 +181,62 @@ describe("rooms", () => {
   });
 });
 
+describe("alone against the family", () => {
+  const solo = async (size: number, face?: string) => {
+    const res = await app.fetch(`${BASE}/api/rooms`, {
+      method: "POST",
+      body: JSON.stringify({ size, pawns: 2, solo: true }),
+    });
+    const { code } = (await res.json()) as { code: string };
+    const t = token();
+    const c = await Client.open(`/api/rooms/${code}/ws`, t);
+    c.send({ t: "join", token: t, name: "Asha", face });
+    await c.until(() => c.state);
+    return { code, t, c };
+  };
+
+  it("starts at once, with relatives other than the one the player chose", async () => {
+    const { c } = await solo(4, "nani");
+    expect(c.state).toMatchObject({ status: "playing", kind: "solo", each: 2, you: 0 });
+    expect(c.state.seats.map((s: any) => s.computer)).toEqual([false, true, true, true]);
+    expect(new Set(c.state.seats.map((s: any) => s.face))).toEqual(new Set(["nani", "dadaji", "chacha", "bua"]));
+    expect(c.state.pawns.every((p: number[]) => p.length === 2)).toBe(true);
+  });
+
+  it("ends when the player leaves", async () => {
+    const { code, c } = await solo(2);
+    c.send({ t: "leave" });
+    await c.until(() => c.closed);
+    expect(((await (await app.fetch(`${BASE}/api/games/${code}`)).json()) as any).abandoned).toBe(true);
+  });
+
+  it("plays to the end, stays out of the public feed, and rematches with the same settings", async () => {
+    const { code, t, c } = await solo(3);
+    while (c.state.status === "playing") {
+      const s = c.state;
+      if (s.turn === 0) c.send(s.phase === "roll" ? { t: "roll" } : { t: "move", pawn: s.options[0].pawn });
+      else await forceAlarm(code);
+      await c.until(() => c.state.seq > s.seq);
+    }
+    expect(c.state.seats.map((s: any) => s.place).sort()).toEqual([1, 2, 3]);
+    const get = (path: string) =>
+      app.fetch(BASE + path, { headers: { Authorization: `Bearer ${t}` } }).then((r) => r.json()) as Promise<any>;
+    let mine: any;
+    for (let i = 0; i < 40; i++) {
+      mine = await get("/api/mine");
+      if (mine.games.length) break;
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    expect(mine.games[0]).toMatchObject({ code, kind: "solo" });
+    expect((await get("/api/feed")).games.some((g: any) => g.code === code)).toBe(false);
+    expect((await get(`/api/games/${code}`)).each).toBe(2);
+
+    c.send({ t: "rematch" });
+    const next = await c.until(() => c.state.rematch);
+    expect(await get(`/api/rooms/${next}`)).toEqual({ code: next, kind: "solo", status: "lobby" });
+  }, 60_000);
+});
+
 describe("a full game", () => {
   it("plays to the end, then appears in history, the feed and as a replay", async () => {
     const { code, players, tokens } = await started();
@@ -235,6 +300,11 @@ describe("quick match", () => {
     const code = await a.until(() => find(a));
     expect(await b.until(() => find(b))).toBe(code);
     expect(find(lone)).toBeUndefined();
+
+    // A short game is a different queue.
+    const short = await Client.open("/api/match/ws", tokens[2] + "x");
+    short.send({ t: "queue", token: tokens[2] + "x", name: "Q", size: 4, pawns: 2 });
+    await short.until(() => short.messages.some((m) => m.t === "waiting" && m.count === 1));
 
     const p = await Client.room(code, tokens[0]);
     expect(p.state).toMatchObject({ status: "playing", you: 0, kind: "quick" });

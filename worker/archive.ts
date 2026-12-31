@@ -1,4 +1,5 @@
 import { DurableObject } from "cloudflare:workers";
+import type { Face } from "../shared/cast";
 import type { Color } from "../shared/engine";
 import type { Env } from "./env";
 
@@ -9,6 +10,9 @@ interface RecordedPlayer {
   place: number;
   captures: number;
   bot: boolean;
+  /** Missing from games recorded before the family joined. */
+  face?: Face;
+  computer?: boolean;
 }
 
 export interface GameRecord {
@@ -67,6 +71,7 @@ export class Archive extends DurableObject<Env> {
         JSON.stringify(game),
       );
       for (const p of game.players) {
+        if (p.computer) continue;
         this.ctx.storage.sql.exec(
           "INSERT OR REPLACE INTO players (pid, ended_at, code, place, captures) VALUES (?, ?, ?, ?, ?)",
           p.pid,
@@ -79,10 +84,13 @@ export class Archive extends DurableObject<Env> {
     });
   }
 
+  /** Games between people. Playing alone against the computer stays out of the public list. */
   async feed(before: number, viewer: string | null): Promise<GameSummary[]> {
     return this.ctx.storage.sql
       .exec<{ record: string }>(
-        "SELECT record FROM games WHERE abandoned = 0 AND ended_at < ? ORDER BY ended_at DESC LIMIT ?",
+        `SELECT record FROM games
+         WHERE abandoned = 0 AND ended_at < ? AND json_extract(record, '$.kind') <> 'solo'
+         ORDER BY ended_at DESC LIMIT ?`,
         before,
         PAGE,
       )

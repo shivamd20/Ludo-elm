@@ -1,7 +1,8 @@
 import { describe, expect, it } from "vitest";
 import {
-  botPick, HOME, legalPawns, move, newGame, roll, SAFE_CELLS, trackCell, YARD, type Ev, type Game,
+  botPick, conclude, HOME, legalPawns, move, newGame, options, roll, SAFE_CELLS, trackCell, YARD, type Ev, type Game,
 } from "../../shared/engine";
+import { FACES, STYLES } from "../../shared/cast";
 
 const game = (pawns: number[][], turn = 0): Game => ({ ...newGame(pawns.length), pawns, turn });
 const yard = () => [YARD, YARD, YARD, YARD];
@@ -131,5 +132,54 @@ describe("whole games", () => {
       }
       expect(board).toEqual(g.pawns);
     }
+  });
+});
+
+describe("short games", () => {
+  it("gives two pawns each, with one already out", () => {
+    expect(newGame(3, 2).pawns).toEqual([[0, YARD], [0, YARD], [0, YARD]]);
+  });
+
+  it("is won with both pawns home", () => {
+    const g = game([[HOME, 53], [0, YARD]]);
+    expect(roll(g, 3)).toEqual([["r", 0, 3], ["m", 0, 1, 53, HOME, []], ["f", 0, 1], ["f", 1, 2]]);
+    expect(g.phase).toBe("over");
+  });
+});
+
+describe("options", () => {
+  it("says what each move would do", () => {
+    // Red on 3 lands on cell 10 (a star); red on 0 lands on yellow at cell 7.
+    const g = game([[3, 0, YARD, YARD], [31, YARD, YARD, YARD]]);
+    roll(g, 5);
+    expect(options(g)).toEqual([
+      { pawn: 0, from: 3, to: 8, hits: [], safe: true },
+      { pawn: 1, from: 0, to: 5, hits: [[1, 0]], safe: false },
+    ]);
+  });
+});
+
+describe("concluding early", () => {
+  it("places the rest by how far they have come", () => {
+    const g = { ...game([[HOME, HOME], [3, YARD], [40, 2]]), places: [1, 0, 0] };
+    expect(conclude(g)).toEqual([["f", 2, 2], ["f", 1, 3]]);
+    expect(g).toMatchObject({ phase: "over", places: [1, 3, 2] });
+  });
+});
+
+describe("family styles", () => {
+  it.each(FACES)("%s finishes games with legal moves", (face) => {
+    const g = newGame(2, 2);
+    let turns = 0;
+    while (g.phase !== "over" && ++turns < 5000) {
+      if (g.phase === "roll") roll(g, 1 + Math.floor(Math.random() * 6));
+      else expect(move(g, botPick(g, STYLES[face])).length).toBeGreaterThan(0);
+    }
+    expect(g.phase).toBe("over");
+  });
+
+  it("Chachaji goes for the capture", () => {
+    const g = () => ({ ...game([[3, 0], [31, 37]]), phase: "move" as const, dice: 5 });
+    expect(botPick(g(), STYLES.chacha)).toBe(1);
   });
 });

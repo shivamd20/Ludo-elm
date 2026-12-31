@@ -1,9 +1,10 @@
 import { DurableObject } from "cloudflare:workers";
-import { botPick, legalPawns, move, newGame, roll, type Color, type Ev, type Game } from "../shared/engine";
+import { FACES, FAVOURITE_SET, PLAIN, STYLES, type Face, type PawnSet } from "../shared/cast";
+import { botPick, conclude, legalPawns, move, newGame, options, roll, type Color, type Ev, type Game } from "../shared/engine";
 import { eventsMs } from "../shared/timing";
 import type { GameRecord } from "./archive";
 import { archive, type Env } from "./env";
-import { cleanName, createRoom, parseMessage, playerId, randomInt, upgrade } from "./identity";
+import { createRoom, newSeat, parseMessage, playerId, randomInt, upgrade } from "./identity";
 
 export const TURN_MS = 20_000;
 /** How long a dropped player has before a bot plays their turn. */
@@ -14,14 +15,27 @@ const LOBBY_MS = 2 * 60 * 60_000;
 const MAX_SOCKETS = 40;
 /** Missing this many turns in a row hands the seat to a bot until the player acts. */
 const IDLE_LIMIT = 2;
-export const EMOJI_COUNT = 8;
+/** Eight emoji, then six short phrases. */
+export const REACTION_COUNT = 14;
 
 export interface NewSeat {
   pid: string;
   name: string;
+  face: Face;
+  look: PawnSet;
+}
+
+export interface NewRoom {
+  kind: "private" | "quick" | "solo";
+  size: number;
+  each: 2 | 4;
+  /** Players already known, as in a quick match. */
+  seats?: NewSeat[];
 }
 
 interface Seat extends NewSeat {
+  /** Played by the server from the start; such a seat also counts as `left`. */
+  computer?: boolean;
   left: boolean;
   idle: number;
   droppedAt: number;
@@ -29,9 +43,11 @@ interface Seat extends NewSeat {
 
 interface State {
   code: string;
-  kind: "private" | "quick";
+  kind: NewRoom["kind"];
   status: "lobby" | "playing" | "done";
   size: number;
+  /** Pawns per player. Missing in rooms made before short games existed. */
+  each?: 2 | 4;
   createdAt: number;
   startedAt: number;
   endedAt: number;
@@ -59,7 +75,17 @@ export interface Replay {
   startedAt: number;
   endedAt: number;
   abandoned: boolean;
-  players: { name: string; color: Color; place: number; captures: number; bot: boolean }[];
+  each: number;
+  players: {
+    name: string;
+    color: Color;
+    place: number;
+    captures: number;
+    bot: boolean;
+    face: Face;
+    look: PawnSet;
+    computer: boolean;
+  }[];
   log: Ev[];
 }
 
@@ -75,7 +101,7 @@ export class GameRoom extends DurableObject<Env> {
   // ---- RPC -----------------------------------------------------------------
 
   /** Returns false when the code is already taken. */
-  async create(code: string, kind: State["kind"], size: number, seats: NewSeat[]): Promise<boolean> {
+  async create(code: string, { kind, size, each, seats = [] }: NewRoom): Promise<boolean> {
     if (this.state) return false;
     const now = Date.now();
     this.state = {
@@ -83,6 +109,7 @@ export class GameRoom extends DurableObject<Env> {
       kind,
       status: "lobby",
       size,
+      each,
       createdAt: now,
       startedAt: 0,
       endedAt: 0,
@@ -101,8 +128,9 @@ export class GameRoom extends DurableObject<Env> {
     return true;
   }
 
-  async exists(): Promise<boolean> {
-    return this.state !== undefined;
+  /** Enough to decide whether to ask a visitor their name before they take a seat. */
+  async about(): Promise<{ kind: State["kind"]; status: State["status"] } | null> {
+    return this.state ? { kind: this.state.kind, status: this.state.status } : null;
   }
 
   async replay(): Promise<Replay | null> {
@@ -114,6 +142,7 @@ export class GameRoom extends DurableObject<Env> {
       startedAt: s.startedAt,
       endedAt: s.endedAt,
       abandoned: s.abandoned,
+      each: s.each ?? 4,
       players: this.players(s),
       log: s.log,
     };
@@ -135,7 +164,7 @@ export class GameRoom extends DurableObject<Env> {
     if (msg.t === "join") {
       const pid = await playerId(msg.token);
       if (!pid) return ws.close(4400, "bad token");
-      await this.join(s, ws, pid, cleanName(msg.name));
+      await this.join(s, ws, newSeat(pid, msg));
       return;
     }
 
@@ -168,7 +197,7 @@ export class GameRoom extends DurableObject<Env> {
       case "react": {
         const now = Date.now();
         const emoji = msg.emoji;
-        if (typeof emoji !== "number" || !Number.isInteger(emoji) || emoji < 0 || emoji >= EMOJI_COUNT) return;
+        if (typeof emoji !== "number" || !Number.isInteger(emoji) || emoji < 0 || emoji >= REACTION_COUNT) return;
         if (now - att.reactedAt < 700) return;
         ws.serializeAttachment({ ...att, reactedAt: now } satisfies Attachment);
         this.broadcast(JSON.stringify({ t: "react", seat, emoji }));
@@ -180,7 +209,11 @@ export class GameRoom extends DurableObject<Env> {
         return;
       case "rematch":
         if (s.status === "done" && !s.rematch) {
-          const code = await createRoom(this.env, "private", s.seats.length);
+          const code = await createRoom(this.env, {
+            kind: s.kind === "solo" ? "solo" : "private",
+            size: s.seats.length,
+            each: s.each ?? 4,
+          });
           // Another player may have asked while the room was being created.
           s.rematch ??= code;
           await this.commit(s);
@@ -208,24 +241,44 @@ export class GameRoom extends DurableObject<Env> {
     await this.commit(s);
   }
 
-  private async join(s: State, ws: WebSocket, pid: string, name: string) {
+  private async join(s: State, ws: WebSocket, player: NewSeat) {
+    const { pid } = player;
     ws.serializeAttachment({ pid, reactedAt: 0 } satisfies Attachment);
     const seat = s.seats.find((x) => x.pid === pid);
     if (seat) {
       seat.left = false;
       seat.idle = 0;
-      if (s.status === "lobby") seat.name = name;
+      if (s.status === "lobby") Object.assign(seat, player);
     } else if (s.status === "lobby" && s.seats.length < s.size) {
-      s.seats.push({ pid, name, left: false, idle: 0, droppedAt: 0 });
+      s.seats.push({ ...player, left: false, idle: 0, droppedAt: 0 });
+      if (s.kind === "solo") this.seatFamily(s, player.face);
     } else {
       // Everyone else watches.
       ws.send(this.view(s, pid, []));
       return;
     }
     const online = this.online();
-    if (s.status === "lobby" && s.seats.length === s.size && s.seats.every((x) => online.has(x.pid))) this.start(s);
+    if (s.status === "lobby" && s.seats.length === s.size && s.seats.every((x) => x.computer || online.has(x.pid))) this.start(s);
     else this.reschedule(s);
     await this.commit(s);
+  }
+
+  /** Fills a solo game with relatives, leaving out the one the player chose to be. */
+  private seatFamily(s: State, taken: Face) {
+    const faces = FACES.filter((f) => f !== taken);
+    while (s.seats.length < s.size) {
+      const [face] = faces.splice(randomInt(faces.length), 1);
+      s.seats.push({
+        pid: `computer:${face}`,
+        name: face,
+        face,
+        look: FAVOURITE_SET[face],
+        computer: true,
+        left: true,
+        idle: 0,
+        droppedAt: 0,
+      });
+    }
   }
 
   private async leave(s: State, seat: number) {
@@ -246,7 +299,7 @@ export class GameRoom extends DurableObject<Env> {
     s.size = s.seats.length;
     s.status = "playing";
     s.startedAt = now;
-    s.game = newGame(s.size);
+    s.game = newGame(s.size, s.each);
     s.game.turn = randomInt(s.size);
     s.seq = 1;
     s.readyAt = now;
@@ -260,10 +313,15 @@ export class GameRoom extends DurableObject<Env> {
   /** Applies the outcome of an action. `by` is the seat of the human who acted, if any. */
   private async act(s: State, events: Ev[], by?: number) {
     if (by !== undefined) s.seats[by].idle = 0;
+    const g = s.game!;
+    // Nobody wants to watch the computer finish a game against itself.
+    if (s.kind === "solo" && g.phase !== "over" && s.seats.every((x, i) => x.computer || g.places[i] > 0)) {
+      events = [...events, ...conclude(g)];
+    }
     s.log.push(...events);
     s.seq++;
     s.readyAt = Math.max(Date.now(), by === undefined ? s.readyAt : 0) + eventsMs(events);
-    if (s.game!.phase === "over") this.finish(s, false);
+    if (g.phase === "over") this.finish(s, false);
     else this.reschedule(s);
     await this.commit(s, events);
   }
@@ -338,7 +396,7 @@ export class GameRoom extends DurableObject<Env> {
     const g = s.game!;
     const seat = s.seats[g.turn];
     if (!this.botControls(s, seat, online)) seat.idle++;
-    await this.act(s, g.phase === "roll" ? roll(g, randomInt(6) + 1) : move(g, botPick(g)));
+    await this.act(s, g.phase === "roll" ? roll(g, randomInt(6) + 1) : move(g, botPick(g, seat.computer ? STYLES[seat.face] : PLAIN)));
   }
 
   // ---- Output ------------------------------------------------------------------
@@ -383,6 +441,9 @@ export class GameRoom extends DurableObject<Env> {
       place: s.game!.places[i],
       captures: s.game!.captures[i],
       bot: seat.left || seat.idle >= IDLE_LIMIT,
+      face: seat.face ?? "dadaji",
+      look: seat.look ?? "classic",
+      computer: seat.computer ?? false,
     }));
   }
 
@@ -413,6 +474,7 @@ export class GameRoom extends DurableObject<Env> {
       status: s.status,
       abandoned: s.abandoned,
       size: s.size,
+      each: s.each ?? 4,
       you: you < 0 ? null : you,
       host: s.status === "lobby" && you >= 0 && you === this.host(s),
       seats: s.seats.map((x, i) => ({
@@ -422,12 +484,16 @@ export class GameRoom extends DurableObject<Env> {
         bot: s.status === "playing" && this.botControls(s, x, online),
         place: g ? g.places[i] : 0,
         captures: g ? g.captures[i] : 0,
+        face: x.face ?? "dadaji",
+        look: x.look ?? "classic",
+        computer: x.computer ?? false,
       })),
       pawns: g ? g.pawns : [],
       turn: g ? g.turn : 0,
       phase: g ? g.phase : "roll",
       dice: g ? g.dice : 0,
       legal: g ? legalPawns(g) : [],
+      options: g ? options(g) : [],
       left: Math.max(0, Math.min(TURN_MS, s.deadline - Math.max(now, s.readyAt))),
       seq: s.seq,
       events,
