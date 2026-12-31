@@ -1,11 +1,13 @@
-module Ui exposing (Icon(..), ago, button, duration, icon, iconButton, linkButton, notice, pawn, segmented)
+module Ui exposing (Icon(..), ago, button, duration, icon, iconButton, lamp, lampCount, linkButton, notice, pawn, portrait, segmented, sheet)
 
+import Family exposing (Face)
 import Game exposing (Color)
 import Html exposing (Html, text)
 import Html.Attributes as A
 import Html.Events exposing (onClick)
 import Svg
 import Svg.Attributes as S
+import Words exposing (Lang, pick)
 
 
 type Icon
@@ -18,6 +20,10 @@ type Icon
     | Next
     | Previous
     | Smile
+    | Chat
+    | People
+    | Globe
+    | Close
 
 
 icon : Icon -> Html msg
@@ -64,6 +70,18 @@ icon which =
 
                 Smile ->
                     [ "M12 21a9 9 0 100-18 9 9 0 000 18z", "M8.5 14.5a4.5 4.5 0 007 0", "M9 9.5v.01", "M15 9.5v.01" ]
+
+                Chat ->
+                    [ "M20.5 11.500a8.500 8.500 0 01-12.600 7.400L3.500 20.500l1.600-4.300A8.500 8.500 0 1120.500 11.500z", "M9 10.500h.01", "M12.500 10.500h.01", "M16 10.500h.01" ]
+
+                People ->
+                    [ "M9 11a3.500 3.500 0 100-7 3.500 3.500 0 000 7z", "M2.500 20a6.500 6.500 0 0113 0", "M16 4.300a3.500 3.500 0 010 6.500", "M18 14.300a6.500 6.500 0 013.500 5.700" ]
+
+                Globe ->
+                    [ "M12 21a9 9 0 100-18 9 9 0 000 18z", "M3 12h18", "M12 3c5 5.500 5 12.500 0 18", "M12 3c-5 5.500-5 12.500 0 18" ]
+
+                Close ->
+                    [ "M6 6l12 12", "M18 6L6 18" ]
             )
         )
 
@@ -136,44 +154,78 @@ notice title body =
     Html.section [ A.class "panel notice" ] (Html.h2 [] [ text title ] :: body)
 
 
-ago : Int -> Int -> String
-ago now then_ =
+{-| A sheet over the page. Tapping outside closes it.
+-}
+sheet : { onClose : msg, closeLabel : String } -> List (Html msg) -> Html msg
+sheet config body =
+    Html.div [ A.class "overlay" ]
+        [ Html.button [ A.type_ "button", A.class "backdrop", A.attribute "aria-label" config.closeLabel, onClick config.onClose ] []
+        , Html.section [ A.class "panel notice", A.attribute "role" "dialog" ] body
+        ]
+
+
+portrait : Face -> Html msg
+portrait face =
+    Html.img [ A.class "portrait", A.src (Family.picture face), A.alt "" ] []
+
+
+{-| A clay lamp.
+-}
+lamp : Html msg
+lamp =
+    Svg.svg [ S.viewBox "0 0 32 32", S.class "lamp", A.attribute "aria-hidden" "true" ]
+        [ Svg.path [ S.class "flame", S.d "M16 2c4 5 5.500 8 5.500 11a5.500 5.500 0 01-11 0C10.500 10 12 7 16 2z" ] []
+        , Svg.path [ S.class "bowl", S.d "M3 18h26c-1 7-6 11-13 11S4 25 3 18z" ] []
+        ]
+
+
+lampCount : Int -> Html msg
+lampCount n =
+    Html.span [ A.class "lamp-count" ] [ lamp, text (String.fromInt n) ]
+
+
+ago : Lang -> Int -> Int -> String
+ago lang now then_ =
     let
+        w =
+            pick lang
+
         minutes =
             (now - then_) // 60000
 
-        unit n name =
+        unit n hindi one many =
             String.fromInt n
                 ++ " "
-                ++ name
-                ++ (if n == 1 then
-                        " ago"
+                ++ w hindi
+                    (if n == 1 then
+                        one
 
-                    else
-                        "s ago"
-                   )
+                     else
+                        many
+                    )
+                ++ w " पहले" " ago"
     in
     if minutes < 1 then
-        "just now"
+        w "अभी-अभी" "just now"
 
     else if minutes < 60 then
-        unit minutes "minute"
+        unit minutes "मिनट" "minute" "minutes"
 
     else if minutes < 60 * 24 then
-        unit (minutes // 60) "hour"
+        unit (minutes // 60) "घंटे" "hour" "hours"
 
     else
-        unit (minutes // (60 * 24)) "day"
+        unit (minutes // (60 * 24)) "दिन" "day" "days"
 
 
-duration : Int -> String
-duration ms =
+duration : Lang -> Int -> String
+duration lang ms =
     let
         seconds =
             ms // 1000
     in
     if seconds < 60 then
-        String.fromInt seconds ++ " sec"
+        String.fromInt seconds ++ pick lang " सेकंड" " sec"
 
     else
-        String.fromInt (seconds // 60) ++ " min"
+        String.fromInt (seconds // 60) ++ pick lang " मिनट" " min"

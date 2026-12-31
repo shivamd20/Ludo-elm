@@ -1,6 +1,8 @@
 module Game exposing
     ( Color(..)
+    , Corner(..)
     , Event(..)
+    , Option
     , Phase(..)
     , Room
     , Seat
@@ -8,10 +10,12 @@ module Game exposing
     , colorClass
     , colorDecoder
     , colorName
+    , corner
     , encodeEvent
     , eventDecoder
     , home
-    , ordinal
+    , nameOf
+    , opening
     , pawnsHome
     , roomDecoder
     , yard
@@ -20,8 +24,10 @@ module Game exposing
 {-| What the server tells us about a game. Rules live on the server; see shared/engine.ts.
 -}
 
+import Family exposing (Face)
 import Json.Decode as D exposing (Decoder)
 import Json.Encode as E
+import Words exposing (Lang)
 
 
 type Color
@@ -57,14 +63,23 @@ type alias Seat =
     , bot : Bool
     , place : Int
     , captures : Int
+    , face : Face
+    , look : String
+    , computer : Bool
     }
+
+
+type alias Option =
+    { pawn : Int, from : Int, to : Int, hits : List Int, safe : Bool }
 
 
 type alias Room =
     { code : String
     , status : Status
     , abandoned : Bool
+    , solo : Bool
     , size : Int
+    , each : Int
     , you : Maybe Int
     , host : Bool
     , seats : List Seat
@@ -72,7 +87,7 @@ type alias Room =
     , turn : Int
     , phase : Phase
     , dice : Int
-    , legal : List Int
+    , options : List Option
     , left : Int
     , seq : Int
     , events : List Event
@@ -88,6 +103,17 @@ yard =
 home : Int
 home =
     56
+
+
+{-| Where one player's pawns start. In a short game the first is already out; see startingPawns in shared/engine.ts.
+-}
+opening : Int -> List Int
+opening each =
+    if each == 2 then
+        [ 0, yard ]
+
+    else
+        List.repeat each yard
 
 
 pawnsHome : List Int -> Int
@@ -116,20 +142,55 @@ colorClass =
     Maybe.map (\c -> "is-" ++ colorName c) >> Maybe.withDefault "is-plain"
 
 
-ordinal : Int -> String
-ordinal n =
-    case n of
+{-| Relatives are named in the player's language, people as they named themselves.
+-}
+nameOf : Lang -> { a | name : String, face : Face, computer : Bool } -> String
+nameOf lang seat =
+    if seat.computer then
+        Family.name lang seat.face
+
+    else
+        seat.name
+
+
+{-| Where a seat is on screen. The player's own yard is always at the near left.
+-}
+type Corner
+    = NearLeft
+    | FarLeft
+    | FarRight
+    | NearRight
+
+
+corner : Maybe Color -> Color -> Corner
+corner viewer color =
+    let
+        order c =
+            case c of
+                Red ->
+                    0
+
+                Green ->
+                    1
+
+                Yellow ->
+                    2
+
+                Blue ->
+                    3
+    in
+    case modBy 4 (order color - order (Maybe.withDefault Blue viewer)) of
+        0 ->
+            NearLeft
+
         1 ->
-            "1st"
+            FarLeft
 
         2 ->
-            "2nd"
-
-        3 ->
-            "3rd"
+            FarRight
 
         _ ->
-            String.fromInt n ++ "th"
+            NearRight
 
 
 
@@ -169,6 +230,19 @@ seatDecoder =
         |> andMap (D.field "bot" D.bool)
         |> andMap (D.field "place" D.int)
         |> andMap (D.field "captures" D.int)
+        |> andMap (D.field "face" Family.decoder)
+        |> andMap (D.field "look" D.string)
+        |> andMap (D.field "computer" D.bool)
+
+
+optionDecoder : Decoder Option
+optionDecoder =
+    D.map5 Option
+        (D.field "pawn" D.int)
+        (D.field "from" D.int)
+        (D.field "to" D.int)
+        (D.field "hits" (D.list (D.index 0 D.int)))
+        (D.field "safe" D.bool)
 
 
 roomDecoder : Decoder Room
@@ -177,7 +251,9 @@ roomDecoder =
         |> andMap (D.field "code" D.string)
         |> andMap (D.field "status" (enum [ ( "lobby", Lobby ), ( "playing", Playing ), ( "done", Done ) ]))
         |> andMap (D.field "abandoned" D.bool)
+        |> andMap (D.field "kind" (D.map ((==) "solo") D.string))
         |> andMap (D.field "size" D.int)
+        |> andMap (D.field "each" D.int)
         |> andMap (D.field "you" (D.nullable D.int))
         |> andMap (D.field "host" D.bool)
         |> andMap (D.field "seats" (D.list seatDecoder))
@@ -185,7 +261,7 @@ roomDecoder =
         |> andMap (D.field "turn" D.int)
         |> andMap (D.field "phase" (enum [ ( "roll", ToRoll ), ( "move", ToMove ), ( "over", Over ) ]))
         |> andMap (D.field "dice" D.int)
-        |> andMap (D.field "legal" (D.list D.int))
+        |> andMap (D.field "options" (D.list optionDecoder))
         |> andMap (D.field "left" D.int)
         |> andMap (D.field "seq" D.int)
         |> andMap (D.field "events" (D.list eventDecoder))

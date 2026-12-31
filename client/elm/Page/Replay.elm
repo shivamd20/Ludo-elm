@@ -11,6 +11,7 @@ import Http
 import Route
 import Session exposing (Session)
 import Ui exposing (Icon(..))
+import Words exposing (pick)
 
 
 type Model
@@ -124,7 +125,7 @@ updatePlayer session msg player =
             ( player
             , Session.share
                 { url = session.origin ++ Route.toString (Route.Replay player.recording.code)
-                , text = "Watch this Ludo game"
+                , text = pick session.lang "यह लूडो का खेल देखिए" "Watch this Ludo game"
                 }
             )
 
@@ -144,7 +145,7 @@ positions recording =
             { seq = 0
             , events = []
             , colors = List.map .color recording.players
-            , pawns = List.map (\_ -> List.repeat 4 Game.yard) recording.players
+            , pawns = List.map (\_ -> Game.opening recording.each) recording.players
             , turn = 0
             , dice = 0
             , playing = True
@@ -231,6 +232,7 @@ board model =
                 | key = player.recording.code ++ "#" ++ String.fromInt player.cut
                 , positions = Array.get player.index player.positions |> Maybe.map List.singleton |> Maybe.withDefault []
                 , speed = player.speed
+                , dolls = List.map (\p -> { face = p.face, look = p.look }) player.recording.players
                 , showcase = False
             }
 
@@ -239,27 +241,34 @@ board model =
 
 
 view : Session -> Model -> Html Msg
-view _ model =
+view session model =
+    let
+        w =
+            pick session.lang
+    in
     case model of
         Loading _ ->
-            Html.main_ [ A.class "centre" ] [ Ui.notice "Loading the replay…" [] ]
+            Html.main_ [ A.class "centre" ] [ Ui.notice (w "खेल आ रहा है…" "Loading the replay…") [] ]
 
         Missing code ->
             Html.main_ [ A.class "centre" ]
-                [ Ui.notice "No replay here"
-                    [ Html.p [] [ text "This game does not exist or is still being played." ]
-                    , Ui.linkButton { label = "Open the room", class = "primary", href = Route.toString (Route.Room code) }
-                    , Ui.linkButton { label = "Past games", class = "secondary", href = Route.toString Route.History }
+                [ Ui.notice (w "यह खेल यहाँ नहीं है" "No replay here")
+                    [ Html.p [] [ text (w "यह खेल मिला नहीं, या अभी चल रहा है।" "This game does not exist or is still being played.") ]
+                    , Ui.linkButton { label = w "खेल में जाएँ" "Open the game", class = "primary", href = Route.toString (Route.Room code) }
+                    , Ui.linkButton { label = w "पुराने खेल" "Past games", class = "secondary", href = Route.toString Route.History }
                     ]
                 ]
 
         Ready player ->
-            viewPlayer player
+            viewPlayer session player
 
 
-viewPlayer : Player -> Html Msg
-viewPlayer player =
+viewPlayer : Session -> Player -> Html Msg
+viewPlayer session player =
     let
+        w =
+            pick session.lang
+
         end =
             Array.length player.positions - 1
 
@@ -274,7 +283,7 @@ viewPlayer player =
     in
     Html.main_ [ A.class "game" ]
         [ Html.header [ A.class "game-top" ]
-            [ Html.a [ A.class "icon-button", A.href (Route.toString Route.History), A.attribute "aria-label" "Past games" ] [ Ui.icon Back ]
+            [ Html.a [ A.class "icon-button", A.href (Route.toString Route.History), A.attribute "aria-label" (w "पुराने खेल" "Past games") ] [ Ui.icon Back ]
             , Html.div [ A.class "chips" ]
                 (List.indexedMap
                     (\i p ->
@@ -282,15 +291,15 @@ viewPlayer player =
                             [ A.class ("chip " ++ Game.colorClass (Just p.color))
                             , A.classList [ ( "active", turn == i && player.index < end ) ]
                             ]
-                            [ Ui.pawn (Just p.color)
+                            [ Ui.portrait p.face
                             , Html.div [ A.class "chip-text" ]
-                                [ Html.span [ A.class "name" ] [ text p.name ]
+                                [ Html.span [ A.class "name" ] [ text (Game.nameOf session.lang p) ]
                                 , Html.span [ A.class "progress" ]
-                                    (List.map (\n -> Html.i [ A.classList [ ( "in", n <= Game.pawnsHome (pawnsOf i) ) ] ] []) (List.range 1 4)
+                                    (List.map (\n -> Html.i [ A.classList [ ( "in", n <= Game.pawnsHome (pawnsOf i) ) ] ] []) (List.range 1 player.recording.each)
                                         ++ [ Html.small []
                                                 [ text
-                                                    (if p.place > 0 && (player.index == end || Game.pawnsHome (pawnsOf i) == 4) then
-                                                        Game.ordinal p.place
+                                                    (if p.place > 0 && (player.index == end || Game.pawnsHome (pawnsOf i) == player.recording.each) then
+                                                        Words.ordinal session.lang p.place
 
                                                      else
                                                         ""
@@ -311,23 +320,23 @@ viewPlayer player =
                     , A.min "0"
                     , A.max (String.fromInt end)
                     , A.value (String.fromInt player.index)
-                    , A.attribute "aria-label" "Position in the game"
+                    , A.attribute "aria-label" (w "खेल में कहाँ" "Position in the game")
                     , onInput (String.toInt >> Maybe.withDefault 0 >> Sought)
                     ]
                     []
                 , Html.div [ A.class "transport-row" ]
                     [ Html.small [] [ text (String.fromInt player.index ++ " / " ++ String.fromInt end) ]
-                    , Ui.iconButton { label = "Previous roll", icon = Previous, onPress = Sought (player.index - 1) }
+                    , Ui.iconButton { label = w "पिछली चाल" "Previous roll", icon = Previous, onPress = Sought (player.index - 1) }
                     , Ui.iconButton
                         (if player.playing then
-                            { label = "Pause", icon = Pause, onPress = PressedPlay }
+                            { label = w "रोकें" "Pause", icon = Pause, onPress = PressedPlay }
 
                          else
-                            { label = "Play", icon = Play, onPress = PressedPlay }
+                            { label = w "चलाएँ" "Play", icon = Play, onPress = PressedPlay }
                         )
-                    , Ui.iconButton { label = "Next roll", icon = Next, onPress = Sought (player.index + 1) }
+                    , Ui.iconButton { label = w "अगली चाल" "Next roll", icon = Next, onPress = Sought (player.index + 1) }
                     , Ui.segmented
-                        { label = "Speed"
+                        { label = w "रफ़्तार" "Speed"
                         , options = [ ( 1, "1×" ), ( 2, "2×" ), ( 5, "5×" ) ]
                         , selected = player.speed
                         , onSelect = PickedSpeed
@@ -336,10 +345,10 @@ viewPlayer player =
                 , Html.button [ A.type_ "button", A.class "text-button", onClick PressedShare ]
                     [ text
                         (if player.copied then
-                            "Link copied"
+                            w "लिंक कॉपी हो गया" "Link copied"
 
                          else
-                            "Share this replay"
+                            w "यह खेल किसी को भेजें" "Send this game to someone"
                         )
                     ]
                 ]

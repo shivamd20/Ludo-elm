@@ -5,13 +5,14 @@ module Api exposing
     , Player
     , Recording
     , Stats
+    , aboutRoom
     , createRoom
     , feed
     , mine
     , recording
-    , roomExists
     )
 
+import Family exposing (Face)
 import Game exposing (Color, Event)
 import Http
 import Json.Decode as D exposing (Decoder)
@@ -26,6 +27,9 @@ type alias Player =
     , captures : Int
     , bot : Bool
     , you : Bool
+    , face : Face
+    , look : String
+    , computer : Bool
     }
 
 
@@ -57,23 +61,34 @@ type alias Recording =
     , startedAt : Int
     , endedAt : Int
     , abandoned : Bool
+    , each : Int
     , players : List Player
     , log : List Event
     }
 
 
-createRoom : Int -> (Result Http.Error String -> msg) -> Cmd msg
-createRoom size toMsg =
+createRoom : { solo : Bool, size : Int, each : Int } -> (Result Http.Error String -> msg) -> Cmd msg
+createRoom { solo, size, each } toMsg =
     Http.post
         { url = "/api/rooms"
-        , body = Http.jsonBody (E.object [ ( "size", E.int size ) ])
+        , body = Http.jsonBody (E.object [ ( "size", E.int size ), ( "pawns", E.int each ), ( "solo", E.bool solo ) ])
         , expect = Http.expectJson toMsg (D.field "code" D.string)
         }
 
 
-roomExists : String -> (Result Http.Error () -> msg) -> Cmd msg
-roomExists code toMsg =
-    Http.get { url = "/api/rooms/" ++ code, expect = Http.expectWhatever toMsg }
+{-| Whether to ask visitors their name first: only for a private game that has not begun.
+-}
+aboutRoom : String -> (Result Http.Error { invitation : Bool } -> msg) -> Cmd msg
+aboutRoom code toMsg =
+    Http.get
+        { url = "/api/rooms/" ++ code
+        , expect =
+            Http.expectJson toMsg
+                (D.map2 (\kind status -> { invitation = kind == "private" && status == "lobby" })
+                    (D.field "kind" D.string)
+                    (D.field "status" D.string)
+                )
+        }
 
 
 recording : String -> (Result Http.Error Recording -> msg) -> Cmd msg
@@ -117,13 +132,21 @@ authorised session url toMsg decoder =
 
 playerDecoder : Decoder Player
 playerDecoder =
+    let
+        -- Not in games recorded before the family joined.
+        newer field decoder fallback =
+            D.oneOf [ D.field field decoder, D.succeed fallback ]
+    in
     D.map6 Player
         (D.field "name" D.string)
         (D.field "color" Game.colorDecoder)
         (D.field "place" D.int)
         (D.field "captures" D.int)
         (D.field "bot" D.bool)
-        (D.oneOf [ D.field "you" D.bool, D.succeed False ])
+        (newer "you" D.bool False)
+        |> D.map2 (|>) (newer "face" Family.decoder Family.Dadaji)
+        |> D.map2 (|>) (newer "look" D.string "classic")
+        |> D.map2 (|>) (newer "computer" D.bool False)
 
 
 gameDecoder : Decoder Game
@@ -148,10 +171,11 @@ statsDecoder =
 
 recordingDecoder : Decoder Recording
 recordingDecoder =
-    D.map6 Recording
+    D.map7 Recording
         (D.field "code" D.string)
         (D.field "startedAt" D.int)
         (D.field "endedAt" D.int)
         (D.field "abandoned" D.bool)
+        (D.oneOf [ D.field "each" D.int, D.succeed 4 ])
         (D.field "players" (D.list playerDecoder))
         (D.field "log" (D.list Game.eventDecoder))

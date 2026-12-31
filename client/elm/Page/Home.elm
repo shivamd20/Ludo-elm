@@ -1,45 +1,78 @@
 module Page.Home exposing (Model, Msg, init, update, view)
 
 import Api
+import Blessing
 import Browser.Navigation as Nav
+import Family
 import Html exposing (Html, text)
 import Html.Attributes as A
-import Html.Events exposing (onBlur, onInput, onSubmit)
+import Html.Events exposing (onClick, onInput, onSubmit)
 import Http
+import Profile
 import Route
 import Session exposing (Session)
-import Ui
+import Task
+import Treasure
+import Ui exposing (Icon(..))
+import Words exposing (Lang(..), pick)
 
 
 type alias Model =
-    { size : Int
+    { sheet : Maybe Sheet
     , code : String
-    , creating : Bool
-    , problem : Maybe String
+    , creating : Maybe Kind
+    , problem : Maybe Problem
     , waiting : Int
+    , today : String
     }
+
+
+type Kind
+    = Solo
+    | Friends
+
+
+type Problem
+    = TooMany
+    | Offline
+
+
+type Sheet
+    = Me
+    | Rules
+    | Code
+    | Saying Int
 
 
 type Msg
     = GotFeed (Result Http.Error Api.Feed)
+    | GotToday String
+    | ToggledLanguage
     | PickedSize Int
-    | TypedName String
-    | LeftName
+    | PickedLength Int
+    | Opened Sheet
+    | Closed
+    | PressedBlessing
+    | ProfileMsg Profile.Msg
     | TypedCode String
     | SubmittedCode
-    | PressedCreate
+    | PressedCreate Kind
     | Created (Result Http.Error String)
 
 
 init : Session -> ( Model, Cmd Msg )
 init session =
-    ( { size = 2, code = "", creating = False, problem = Nothing, waiting = 0 }
-    , Api.feed session Nothing GotFeed
+    ( { sheet = Nothing, code = "", creating = Nothing, problem = Nothing, waiting = 0, today = "" }
+    , Cmd.batch [ Api.feed session Nothing GotFeed, Task.perform GotToday Blessing.today ]
     )
 
 
 update : Nav.Key -> Msg -> Session -> Model -> ( Model, Session, Cmd Msg )
 update key msg session model =
+    let
+        keep next =
+            ( model, next, Session.save next )
+    in
     case msg of
         GotFeed (Ok { waiting }) ->
             ( { model | waiting = waiting }, session, Cmd.none )
@@ -47,28 +80,42 @@ update key msg session model =
         GotFeed (Err _) ->
             ( model, session, Cmd.none )
 
+        GotToday today ->
+            if session.blessed /= today && session.rolls > 0 then
+                -- Someone who has played before gets their blessing on arrival; a newcomer gets to the game first.
+                bless { model | today = today } session
+
+            else
+                ( { model | today = today }, session, Cmd.none )
+
+        PressedBlessing ->
+            bless model session
+
+        ToggledLanguage ->
+            keep
+                { session
+                    | lang =
+                        if session.lang == Hindi then
+                            English
+
+                        else
+                            Hindi
+                }
+
         PickedSize size ->
-            ( { model | size = size }, session, Cmd.none )
+            keep { session | size = size }
 
-        TypedName name ->
-            ( model, { session | name = String.left 16 name }, Cmd.none )
+        PickedLength each ->
+            keep { session | each = each }
 
-        LeftName ->
-            let
-                name =
-                    String.trim session.name
+        Opened sheet ->
+            ( { model | sheet = Just sheet }, session, Cmd.none )
 
-                saved =
-                    { session
-                        | name =
-                            if name == "" then
-                                "Player"
+        Closed ->
+            ( { model | sheet = Nothing }, session, Cmd.none )
 
-                            else
-                                name
-                    }
-            in
-            ( model, saved, Session.save saved )
+        ProfileMsg sub ->
+            keep (Profile.update sub session)
 
         TypedCode code ->
             ( { model | code = code |> String.toUpper |> String.filter Char.isAlphaNum |> String.left 6 }
@@ -86,23 +133,33 @@ update key msg session model =
                 Cmd.none
             )
 
-        PressedCreate ->
-            ( { model | creating = True, problem = Nothing }, session, Api.createRoom model.size Created )
+        PressedCreate kind ->
+            let
+                next =
+                    { session | met = session.met || kind == Friends }
+            in
+            ( { model | creating = Just kind, problem = Nothing }
+            , next
+            , Cmd.batch
+                [ Session.save next
+                , Api.createRoom { solo = kind == Solo, size = session.size, each = session.each } Created
+                ]
+            )
 
         Created (Ok code) ->
             ( model, session, Nav.pushUrl key (Route.toString (Route.Room code)) )
 
         Created (Err error) ->
             ( { model
-                | creating = False
+                | creating = Nothing
                 , problem =
                     Just
                         (case error of
                             Http.BadStatus 429 ->
-                                "That is a lot of rooms. Try again in a minute."
+                                TooMany
 
                             _ ->
-                                "Could not make a room. Check your connection and try again."
+                                Offline
                         )
               }
             , session
@@ -110,76 +167,204 @@ update key msg session model =
             )
 
 
+{-| One lamp a day, with a saying. Pressing again the same day just repeats the saying.
+-}
+bless : Model -> Session -> ( Model, Session, Cmd Msg )
+bless model session =
+    if session.blessed == model.today || model.today == "" then
+        ( { model | sheet = Just (Saying (session.blessings - 1)) }, session, Cmd.none )
+
+    else
+        let
+            next =
+                { session | blessed = model.today, blessings = session.blessings + 1, lamps = session.lamps + 1 }
+        in
+        ( { model | sheet = Just (Saying session.blessings) }
+        , next
+        , Cmd.batch
+            [ Session.save next
+            , Session.speak next { who = Just Family.Dadaji, after = False } (Blessing.nth next.lang session.blessings)
+            ]
+        )
+
+
 view : Session -> Model -> Html Msg
 view session model =
+    let
+        w =
+            pick session.lang
+    in
     Html.main_ [ A.class "home" ]
-        [ Html.header [ A.class "home-title" ]
-            [ Html.h1 [] [ text "Ludo" ]
-            , Html.p [] [ text "Race your four pawns home. No sign-up, just play." ]
+        [ Html.header [ A.class "home-top" ]
+            [ Html.button [ A.type_ "button", A.class "language", onClick ToggledLanguage ]
+                [ text (w "English" "हिन्दी") ]
+            , Html.h1 [] [ text (w "लूडो" "Ludo") ]
+            ]
+        , Html.div [ A.class "home-extras" ]
+            [ Html.button
+                [ A.type_ "button"
+                , A.classList [ ( "pill", True ), ( "fresh", model.today /= "" && session.blessed /= model.today ) ]
+                , onClick PressedBlessing
+                ]
+                [ Html.img [ A.src (Family.picture Family.Dadaji), A.alt "" ] []
+                , text (w "आज का आशीर्वाद" "Today's blessing")
+                ]
+            , Html.a [ A.class "pill", A.href (Route.toString Route.Treasure) ]
+                [ Ui.lampCount session.lamps, text (w "ख़ज़ाना" "Treasure") ]
             ]
         , Html.section [ A.class "panel home-panel" ]
-            [ Html.label [ A.class "field" ]
-                [ Html.span [] [ text "Playing as" ]
-                , Html.input
-                    [ A.value session.name
-                    , A.maxlength 16
-                    , A.autocomplete False
-                    , A.spellcheck False
-                    , onInput TypedName
-                    , onBlur LeftName
+            [ Html.button [ A.type_ "button", A.class "me", onClick (Opened Me) ]
+                [ Ui.portrait session.face
+                , Html.span []
+                    [ Html.small [] [ text (w "आपका नाम" "Your name") ]
+                    , Html.strong [] [ text (Session.named session) ]
                     ]
-                    []
+                , Html.u [] [ text (w "बदलें" "Change") ]
                 ]
-            , Html.div [ A.class "field" ]
-                [ Html.span [] [ text "Players" ]
-                , Ui.segmented
-                    { label = "Number of players"
-                    , options = [ ( 2, "2" ), ( 3, "3" ), ( 4, "4" ) ]
-                    , selected = model.size
-                    , onSelect = PickedSize
-                    }
+            , Html.div [ A.class "setup" ]
+                [ Html.div []
+                    [ Html.span [] [ text (w "खिलाड़ी" "Players") ]
+                    , Ui.segmented
+                        { label = w "कितने खिलाड़ी" "Number of players"
+                        , options = [ ( 2, "2" ), ( 3, "3" ), ( 4, "4" ) ]
+                        , selected = session.size
+                        , onSelect = PickedSize
+                        }
+                    ]
+                , Html.div []
+                    [ Html.span [] [ text (w "खेल" "Game") ]
+                    , Ui.segmented
+                        { label = w "खेल कितना लंबा" "Length of the game"
+                        , options = [ ( 2, w "छोटा" "Short" ), ( 4, w "पूरा" "Full" ) ]
+                        , selected = session.each
+                        , onSelect = PickedLength
+                        }
+                    ]
                 ]
-            , Ui.button
-                { label =
-                    if model.creating then
-                        "Setting up…"
-
-                    else
-                        "Play with friends"
+            , bigButton
+                { icon = Play
                 , class = "primary"
-                , onPress =
-                    if model.creating then
-                        Nothing
-
-                    else
-                        Just PressedCreate
+                , title = w "अभी खेलें" "Play now"
+                , note = w "घरवालों के साथ (कंप्यूटर)" "With the family (computer)"
+                , busy = model.creating == Just Solo
+                , onPress = PressedCreate Solo
                 }
-            , Ui.linkButton
-                { label = "Find a match", class = "secondary", href = Route.toString (Route.Match model.size) }
-            , if model.waiting > 0 then
-                Html.p [ A.class "hint" ]
-                    [ text
-                        (if model.waiting == 1 then
-                            "1 person is waiting for a match"
+            , bigButton
+                { icon = Chat
+                , class = "whatsapp"
+                , title = w "अपनों को बुलाएँ" "Invite your people"
+                , note = w "WhatsApp पर न्योता भेजें" "Send an invitation on WhatsApp"
+                , busy = model.creating == Just Friends
+                , onPress = PressedCreate Friends
+                }
+            , Html.a [ A.class "button big secondary", A.href (Route.toString (Route.Match session.size)) ]
+                [ Ui.icon Globe
+                , Html.span []
+                    [ Html.strong [] [ text (w "ऑनलाइन खेलें" "Play online") ]
+                    , Html.small []
+                        [ text
+                            (if model.waiting > 0 then
+                                w
+                                    (String.fromInt model.waiting ++ " लोग अभी इंतज़ार में हैं")
+                                    (String.fromInt model.waiting ++ " waiting right now")
 
-                         else
-                            String.fromInt model.waiting ++ " people are waiting for a match"
-                        )
+                             else
+                                w "किसी नए साथी के साथ" "With someone new"
+                            )
+                        ]
                     ]
-
-              else
-                text ""
+                ]
             , case model.problem of
                 Just problem ->
-                    Html.p [ A.class "problem", A.attribute "role" "alert" ] [ text problem ]
+                    Html.p [ A.class "problem", A.attribute "role" "alert" ]
+                        [ text
+                            (case problem of
+                                TooMany ->
+                                    w "बहुत सारे खेल बन गए। एक मिनट बाद फिर कोशिश करें।" "That is a lot of games. Try again in a minute."
+
+                                Offline ->
+                                    w "खेल शुरू नहीं हो पाया। इंटरनेट देखकर फिर कोशिश करें।" "Could not start a game. Check your connection and try again."
+                            )
+                        ]
 
                 Nothing ->
                     text ""
+            ]
+        , Html.footer [ A.class "home-footer" ]
+            [ link (Opened Rules) (w "कैसे खेलें" "How to play")
+            , link (Opened Code) (w "कोड है?" "Have a code?")
+            , Html.a [ A.class "text-button", A.href (Route.toString Route.History) ] [ text (w "पुराने खेल" "Past games") ]
+            ]
+        , case model.sheet of
+            Just sheet ->
+                Ui.sheet { onClose = Closed, closeLabel = w "बंद करें" "Close" } (viewSheet session model sheet)
+
+            Nothing ->
+                text ""
+        ]
+
+
+link : msg -> String -> Html msg
+link msg label =
+    Html.button [ A.type_ "button", A.class "text-button", onClick msg ] [ text label ]
+
+
+bigButton : { icon : Icon, class : String, title : String, note : String, busy : Bool, onPress : msg } -> Html msg
+bigButton config =
+    Html.button
+        [ A.type_ "button"
+        , A.class ("button big " ++ config.class)
+        , A.disabled config.busy
+        , onClick config.onPress
+        ]
+        [ Ui.icon config.icon
+        , Html.span [] [ Html.strong [] [ text config.title ], Html.small [] [ text config.note ] ]
+        ]
+
+
+viewSheet : Session -> Model -> Sheet -> List (Html Msg)
+viewSheet session model sheet =
+    let
+        w =
+            pick session.lang
+
+        done label =
+            Ui.button { label = label, class = "primary", onPress = Just Closed }
+    in
+    case sheet of
+        Me ->
+            List.map (Html.map ProfileMsg) (Profile.view { voice = True } session)
+                ++ [ done (w "ठीक है" "Done") ]
+
+        Rules ->
+            [ Html.h2 [] [ text (w "कैसे खेलें" "How to play") ]
+            , Html.ul [ A.class "rules" ]
+                (List.map (\rule -> Html.li [] [ text rule ])
+                    [ w "6 आने पर मोहरा बाहर निकलता है।" "A 6 brings a pawn out."
+                    , w "किसी के मोहरे पर पहुँचे, तो वह वापस अपने घर जाता है।" "Land on someone's pawn and it goes back to its yard."
+                    , w "★ वाले खाने पर कोई नहीं काट सकता।" "On a ★ square, nobody can take you."
+                    , w "6 आए, मोहरा काटें या घर पहुँचाएँ, तो एक और बारी।" "A 6, a capture or a pawn brought home gives you another turn."
+                    , w "लगातार तीन बार 6 आया, तो बारी गई।" "Three 6s in a row and you lose the turn."
+                    , w "जिसके सारे मोहरे पहले बीच में पहुँचे, वह जीता।" "First to bring every pawn to the centre wins."
+                    , w "हर बारी के लिए 20 सेकंड मिलते हैं।" "You have 20 seconds for each turn."
+                    ]
+                )
+            , Html.p [ A.class "hint" ]
+                [ text
+                    (w "लूडो भारत के पुराने खेल पचीसी से निकला है। छोटे खेल में हर खिलाड़ी के दो मोहरे होते हैं और एक पहले से बाहर होता है।"
+                        "Ludo comes from pachisi, an old Indian game. In a short game everyone has two pawns, and one starts outside."
+                    )
+                ]
+            , done (w "समझ गए" "Got it")
+            ]
+
+        Code ->
+            [ Html.h2 [] [ text (w "खेल का कोड" "Game code") ]
             , Html.form [ A.class "join", onSubmit SubmittedCode ]
                 [ Html.input
                     [ A.value model.code
-                    , A.placeholder "Room code"
-                    , A.attribute "aria-label" "Room code"
+                    , A.placeholder "ABC234"
+                    , A.attribute "aria-label" (w "खेल का कोड" "Game code")
                     , A.attribute "autocapitalize" "characters"
                     , A.autocomplete False
                     , A.spellcheck False
@@ -187,24 +372,22 @@ view session model =
                     ]
                     []
                 , Html.button
-                    [ A.type_ "submit", A.class "button secondary", A.disabled (String.length model.code /= 6) ]
-                    [ text "Join" ]
+                    [ A.type_ "submit", A.class "button primary", A.disabled (String.length model.code /= 6) ]
+                    [ text (w "खेल में जाएँ" "Join the game") ]
                 ]
             ]
-        , Html.footer [ A.class "home-footer" ]
-            [ Html.a [ A.href (Route.toString Route.History) ] [ text "Past games" ]
-            , Html.details [ A.class "rules" ]
-                [ Html.summary [] [ text "How to play" ]
-                , Html.ul [ A.class "panel" ]
-                    (List.map (\rule -> Html.li [] [ text rule ])
-                        [ "Roll a 6 to bring a pawn out of your yard."
-                        , "Land on an opponent to send their pawn back. Starred squares are safe."
-                        , "Roll again after a 6, a capture, or bringing a pawn home."
-                        , "Three 6s in a row and you lose the turn."
-                        , "Reach the centre by exact roll. All four pawns home wins."
-                        , "You have 20 seconds per turn. If you drop out, a bot plays until you return."
-                        ]
-                    )
+
+        Saying n ->
+            [ Html.div [ A.class "blessing" ]
+                [ Html.img [ A.src (Family.smiling Family.Dadaji), A.alt (Family.name session.lang Family.Dadaji) ] []
+                , Html.blockquote [] [ text (Blessing.nth session.lang n) ]
+                , Html.p [ A.class "gift" ] [ Ui.lamp, text (w "आज का एक दीया आपका" "Today's lamp is yours") ]
+                , case Treasure.promise session of
+                    Just label ->
+                        Html.p [ A.class "hint" ] [ text label ]
+
+                    Nothing ->
+                        text ""
                 ]
+            , done (w "धन्यवाद, दादाजी" "Thank you, Dadaji")
             ]
-        ]
