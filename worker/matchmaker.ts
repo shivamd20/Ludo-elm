@@ -1,11 +1,11 @@
 import { DurableObject } from "cloudflare:workers";
 import type { Env } from "./env";
-import { cleanName, createRoom, parseMessage, playerId, upgrade } from "./identity";
+import { createRoom, isSize, newSeat, parseMessage, pawnsEach, playerId, upgrade } from "./identity";
+import type { NewSeat } from "./room";
 
-interface Waiting {
-  pid: string;
-  name: string;
+interface Waiting extends NewSeat {
   size: number;
+  each: 2 | 4;
   since: number;
 }
 
@@ -31,20 +31,26 @@ export class Matchmaker extends DurableObject<Env> {
     const msg = parseMessage(raw);
     if (msg?.t !== "queue") return;
     const pid = await playerId(msg.token);
-    const size = Number(msg.size);
-    if (!pid || ![2, 3, 4].includes(size)) return ws.close(4400, "bad request");
+    const size = msg.size;
+    const each = pawnsEach(msg.pawns);
+    if (!pid || !isSize(size)) return ws.close(4400, "bad request");
 
     // A second tab replaces the first, so nobody is matched against themselves.
     for (const other of this.queue()) {
       if (other.pid === pid && other.ws !== ws) this.dismiss(other.ws, "replaced");
     }
-    ws.serializeAttachment({ pid, name: cleanName(msg.name), size, since: Date.now() } satisfies Waiting);
+    ws.serializeAttachment({ ...newSeat(pid, msg), size, each, since: Date.now() } satisfies Waiting);
 
-    const group = this.queue().filter((w) => w.size === size).slice(0, size);
+    const group = this.queue().filter((w) => w.size === size && w.each === each).slice(0, size);
     if (group.length === size) {
       // Take them out of the queue before awaiting so nobody is matched twice.
       for (const w of group) w.ws.serializeAttachment(null);
-      const code = await createRoom(this.env, "quick", size, group.map(({ pid, name }) => ({ pid, name })));
+      const code = await createRoom(this.env, {
+        kind: "quick",
+        size,
+        each,
+        seats: group.map(({ pid, name, face, look }) => ({ pid, name, face, look })),
+      });
       for (const w of group) this.send(w.ws, { t: "matched", code });
     }
     this.announce();
@@ -76,7 +82,7 @@ export class Matchmaker extends DurableObject<Env> {
   private announce() {
     const queue = this.queue();
     for (const w of queue) {
-      this.send(w.ws, { t: "waiting", count: queue.filter((x) => x.size === w.size).length, size: w.size });
+      this.send(w.ws, { t: "waiting", count: queue.filter((x) => x.size === w.size && x.each === w.each).length, size: w.size });
     }
   }
 

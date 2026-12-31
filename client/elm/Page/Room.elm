@@ -1,10 +1,11 @@
 module Page.Room exposing (Model, Msg, board, fromBoard, init, socket, subscriptions, update, view)
 
 import Api
-import Board
+import Board exposing (Moment(..))
 import Browser.Events
 import Browser.Navigation as Nav
-import Game exposing (Event(..), Phase(..), Room, Seat, Status(..))
+import Family exposing (Cue(..), Face)
+import Game exposing (Corner(..), Event(..), Option, Phase(..), Room, Seat, Status(..))
 import Html exposing (Html, text)
 import Html.Attributes as A
 import Html.Events exposing (onClick)
@@ -13,14 +14,20 @@ import Http
 import Json.Decode as D
 import Json.Encode as E
 import Process
+import Profile
 import Route
 import Session exposing (Session, SocketEvent(..))
 import Task
+import Treasure exposing (Item)
 import Ui exposing (Icon(..))
+import Url
+import Words exposing (Lang, pick)
 
 
 type Link
     = Checking
+      -- Someone invited this player, and we do not know their name yet.
+    | Introducing
     | Connected
     | Reconnecting
     | Missing
@@ -34,13 +41,25 @@ type alias Model =
     -- stay around until the board has caught up.
     , history : List Room
     , settled : Int
+
+    -- The last position this player was told is theirs to play.
+    , announced : Int
     , pending : Bool
     , reactions : List Reaction
-    , nextReaction : Int
+
+    -- At most one speech bubble at a time, so lines never overlap.
+    , bubble : Maybe Bubble
+    , shout : Maybe Shout
+    , count : Int
+
+    -- Lines said and slow turns so far, so that nobody repeats themselves or nags.
+    , lines : Int
+    , waits : Int
     , reacting : Bool
     , leaving : Bool
     , copied : Bool
     , rematching : Bool
+    , reward : Maybe Reward
     }
 
 
@@ -48,8 +67,24 @@ type alias Reaction =
     { id : Int, seat : Int, emoji : Int }
 
 
+type alias Bubble =
+    { id : Int, seat : Int, text : String }
+
+
+{-| Large words over the board: the number rolled, or what just happened.
+-}
+type alias Shout =
+    { id : Int, text : String, big : Bool }
+
+
+type alias Reward =
+    { lamps : Int, item : Maybe Item }
+
+
 type Msg
-    = Checked (Result Http.Error ())
+    = Checked (Result Http.Error { invitation : Bool })
+    | ProfileMsg Profile.Msg
+    | PressedJoin
     | SocketEvent SocketEvent
     | FromBoard Board.Msg
     | PressedRoll
@@ -61,11 +96,15 @@ type Msg
     | ToggledReactions
     | Reacted Int
     | ReactionFaded Int
+    | BubbleFaded Int
+    | ShoutFaded Int
+    | Waited Int
     | PressedBack
     | PressedStay
     | ConfirmedLeave
     | PressedResume
     | PressedRematch
+    | PickedItem Item
     | PressedKey String
 
 
@@ -75,15 +114,21 @@ init code =
       , link = Checking
       , history = []
       , settled = -1
+      , announced = -1
       , pending = False
       , reactions = []
-      , nextReaction = 0
+      , bubble = Nothing
+      , shout = Nothing
+      , count = 0
+      , lines = 0
+      , waits = 0
       , reacting = False
       , leaving = False
       , copied = False
       , rematching = False
+      , reward = Nothing
       }
-    , Api.roomExists code Checked
+    , Api.aboutRoom code Checked
     )
 
 
@@ -143,7 +188,8 @@ shown model =
 
 type Action
     = MayRoll
-    | MayMove (List Int)
+      -- Each choice stands for every pawn that would make the same move.
+    | MayMove (List Option)
     | MustWait
 
 
@@ -166,7 +212,7 @@ action model =
                         MayRoll
 
                     ToMove ->
-                        MayMove room.legal
+                        MayMove room.options
 
                     Over ->
                         MustWait
@@ -175,126 +221,217 @@ action model =
             MustWait
 
 
+{-| Moves that really differ: pawns waiting on the same square count once.
+-}
+choices : List Option -> List Option
+choices options =
+    List.foldl
+        (\option kept ->
+            if List.any (\o -> o.from == option.from) kept then
+                kept
+
+            else
+                option :: kept
+        )
+        []
+        options
+        |> List.reverse
+
+
+seatAt : Int -> Room -> Maybe Seat
+seatAt i room =
+    room.seats |> List.drop i |> List.head
+
+
 
 -- UPDATE
 
 
-update : Nav.Key -> Session -> Msg -> Model -> ( Model, Cmd Msg )
+update : Nav.Key -> Session -> Msg -> Model -> ( Model, Session, Cmd Msg )
 update key session msg model =
+    let
+        same ( next, cmd ) =
+            ( next, session, cmd )
+    in
     case msg of
-        Checked (Ok ()) ->
-            ( { model | link = Reconnecting }
-            , Session.connect session ("/api/rooms/" ++ model.code ++ "/ws") [ ( "t", E.string "join" ) ]
-            )
+        Checked (Ok { invitation }) ->
+            if invitation && session.name == "" && not session.met then
+                same ( { model | link = Introducing }, Cmd.none )
+
+            else
+                same (join session model)
 
         Checked (Err (Http.BadStatus _)) ->
-            ( { model | link = Missing }, Cmd.none )
+            same ( { model | link = Missing }, Cmd.none )
 
         Checked (Err _) ->
-            ( { model | link = Reconnecting }
-            , Process.sleep 2000 |> Task.andThen (\_ -> Task.succeed ()) |> Task.perform (\_ -> Checked (Ok ()))
-            )
+            same
+                ( { model | link = Reconnecting }
+                , Process.sleep 2000 |> Task.perform (\_ -> Checked (Ok { invitation = False }))
+                )
+
+        ProfileMsg sub ->
+            let
+                next =
+                    Profile.update sub session
+            in
+            ( model, next, Session.save next )
+
+        PressedJoin ->
+            let
+                next =
+                    { session | met = True }
+
+                ( joined, cmd ) =
+                    join next model
+            in
+            ( joined, next, Cmd.batch [ Session.save next, cmd ] )
 
         SocketEvent Opened ->
-            ( { model | link = Connected, pending = False }, Cmd.none )
+            same ( { model | link = Connected, pending = False }, Cmd.none )
 
         SocketEvent Lost ->
-            ( { model | link = Reconnecting }, Cmd.none )
+            same ( { model | link = Reconnecting }, Cmd.none )
 
         SocketEvent (Received value) ->
             case D.decodeValue incoming value of
                 Ok (State room) ->
-                    ( receive room model, Cmd.none )
+                    received key session room model
 
-                Ok (React seat emoji) ->
-                    ( { model
-                        | reactions = { id = model.nextReaction, seat = seat, emoji = emoji } :: model.reactions
-                        , nextReaction = model.nextReaction + 1
-                      }
-                    , later 2600 (ReactionFaded model.nextReaction)
-                    )
+                Ok (React seat n) ->
+                    if n < List.length emojis then
+                        same
+                            ( { model
+                                | reactions = { id = model.count, seat = seat, emoji = n } :: model.reactions
+                                , count = model.count + 1
+                              }
+                            , later 2600 (ReactionFaded model.count)
+                            )
+
+                    else
+                        same (utter seat (phraseAt session.lang (n - List.length emojis)) model)
 
                 Err _ ->
-                    ( model, Cmd.none )
+                    same ( model, Cmd.none )
 
         FromBoard (Board.Settled seq) ->
-            ( { model | settled = max seq model.settled }, Cmd.none )
+            same (ready session { model | settled = max seq model.settled })
 
         FromBoard Board.TappedDie ->
-            roll model
+            roll session model
 
         FromBoard (Board.TappedPawn pawn) ->
-            move pawn model
+            move session pawn model
+
+        FromBoard (Board.Happened moment) ->
+            same (react session moment model)
 
         PressedRoll ->
-            roll model
+            roll session model
 
         PressedPawn pawn ->
-            move pawn model
+            move session pawn model
 
         PressedKey pressed ->
             case ( action model, pressed ) of
                 ( MayRoll, " " ) ->
-                    roll model
+                    roll session model
 
-                ( MayMove _, _ ) ->
-                    String.toInt pressed |> Maybe.map (\n -> move (n - 1) model) |> Maybe.withDefault ( model, Cmd.none )
+                ( MayMove options, _ ) ->
+                    String.toInt pressed
+                        |> Maybe.andThen (\n -> choices options |> List.drop (n - 1) |> List.head)
+                        |> Maybe.map (\option -> move session option.pawn model)
+                        |> Maybe.withDefault (same ( model, Cmd.none ))
 
                 _ ->
-                    ( model, Cmd.none )
+                    same ( model, Cmd.none )
 
         PressedStart ->
-            ( model, Session.send "start" [] )
+            same ( model, Session.send "start" [] )
 
         PressedShare ->
-            ( model
-            , Session.share
-                { url = session.origin ++ Route.toString (Route.Room model.code)
-                , text = "Join my Ludo game"
-                }
-            )
+            same ( model, Session.share { url = inviteUrl session model, text = invitationText session.lang } )
 
         Copied ok ->
-            ( { model | copied = ok }, later 2500 ForgotCopy )
+            same ( { model | copied = ok }, later 2500 ForgotCopy )
 
         ForgotCopy ->
-            ( { model | copied = False }, Cmd.none )
+            same ( { model | copied = False }, Cmd.none )
 
         ToggledReactions ->
-            ( { model | reacting = not model.reacting }, Cmd.none )
+            same ( { model | reacting = not model.reacting }, Cmd.none )
 
-        Reacted emoji ->
-            ( { model | reacting = False }, Session.send "react" [ ( "emoji", E.int emoji ) ] )
+        Reacted n ->
+            same ( { model | reacting = False }, Session.send "react" [ ( "emoji", E.int n ) ] )
 
         ReactionFaded id ->
-            ( { model | reactions = List.filter (\r -> r.id /= id) model.reactions }, Cmd.none )
+            same ( { model | reactions = List.filter (\r -> r.id /= id) model.reactions }, Cmd.none )
+
+        BubbleFaded id ->
+            if Maybe.map .id model.bubble == Just id then
+                same ( { model | bubble = Nothing }, Cmd.none )
+
+            else
+                same ( model, Cmd.none )
+
+        ShoutFaded id ->
+            if Maybe.map .id model.shout == Just id then
+                same ( { model | shout = Nothing }, Cmd.none )
+
+            else
+                same ( model, Cmd.none )
+
+        Waited seq ->
+            -- Taking your time is fine: only every third slow turn gets a remark.
+            if (action model == MustWait) || Maybe.map .seq (latest model) /= Just seq then
+                same ( model, Cmd.none )
+
+            else if modBy 3 model.waits == 0 then
+                same (hurry session { model | waits = model.waits + 1 })
+
+            else
+                same ( { model | waits = model.waits + 1 }, Cmd.none )
 
         PressedBack ->
             case latest model of
                 Just room ->
                     if room.status == Playing && room.you /= Nothing then
-                        ( { model | leaving = True }, Cmd.none )
+                        same ( { model | leaving = True }, Cmd.none )
 
                     else if room.status == Lobby then
-                        ( model, Cmd.batch [ Session.leave, goHome key ] )
+                        same ( model, Cmd.batch [ Session.leave, goHome key ] )
 
                     else
-                        ( model, goHome key )
+                        same ( model, goHome key )
 
                 Nothing ->
-                    ( model, goHome key )
+                    same ( model, goHome key )
 
         PressedStay ->
-            ( { model | leaving = False }, Cmd.none )
+            same ( { model | leaving = False }, Cmd.none )
 
         ConfirmedLeave ->
-            ( model, Cmd.batch [ Session.leave, goHome key ] )
+            same ( model, Cmd.batch [ Session.leave, goHome key ] )
 
         PressedResume ->
-            ( model, Session.send "back" [] )
+            same ( model, Session.send "back" [] )
 
         PressedRematch ->
-            ( { model | rematching = True }, Session.send "rematch" [] )
+            same ( { model | rematching = True }, Session.send "rematch" [] )
+
+        PickedItem item ->
+            let
+                next =
+                    Treasure.choose item session
+            in
+            ( model, next, Session.save next )
+
+
+join : Session -> Model -> ( Model, Cmd Msg )
+join session model =
+    ( { model | link = Reconnecting }
+    , Session.connect session ("/api/rooms/" ++ model.code ++ "/ws") [ ( "t", E.string "join" ) ]
+    )
 
 
 goHome : Nav.Key -> Cmd msg
@@ -307,6 +444,49 @@ later ms msg =
     Process.sleep ms |> Task.perform (\_ -> msg)
 
 
+received : Nav.Key -> Session -> Room -> Model -> ( Model, Session, Cmd Msg )
+received key session room old =
+    let
+        model =
+            receive room old
+
+        ( next, cmd ) =
+            if List.isEmpty room.events then
+                ready session model
+
+            else
+                ( model, Cmd.none )
+
+        place =
+            room.you |> Maybe.andThen (\i -> seatAt i room) |> Maybe.map .place |> Maybe.withDefault 0
+    in
+    case ( old.rematching, room.rematch ) of
+        ( True, Just code ) ->
+            -- This player asked for another game, so take them straight there.
+            ( next, session, Nav.pushUrl key (Route.toString (Route.Room code)) )
+
+        _ ->
+            if room.status == Done && not room.abandoned && place > 0 && not (List.member room.code session.credited) then
+                let
+                    lamps =
+                        if place == 1 then
+                            3
+
+                        else
+                            1
+
+                    richer =
+                        { session | lamps = session.lamps + lamps, credited = room.code :: session.credited }
+                in
+                ( { next | reward = Just { lamps = lamps, item = Treasure.unlockedBetween session.lamps richer.lamps } }
+                , richer
+                , Cmd.batch [ cmd, Session.save richer ]
+                )
+
+            else
+                ( next, session, cmd )
+
+
 receive : Room -> Model -> Model
 receive room model =
     let
@@ -314,7 +494,16 @@ receive room model =
             case model.history of
                 newest :: older ->
                     if newest.seq == room.seq then
-                        room :: older
+                        -- The same position again, because someone came or went. Keep how it was reached.
+                        { room
+                            | events =
+                                if List.isEmpty room.events then
+                                    newest.events
+
+                                else
+                                    room.events
+                        }
+                            :: older
 
                     else
                         room :: model.history
@@ -327,7 +516,7 @@ receive room model =
         , pending = False
         , settled =
             -- Without events there is nothing to animate.
-            if List.isEmpty room.events then
+            if List.isEmpty room.events && Maybe.map .seq (latest model) /= Just room.seq then
                 max room.seq model.settled
 
             else
@@ -335,27 +524,301 @@ receive room model =
     }
 
 
-roll : Model -> ( Model, Cmd Msg )
-roll model =
-    if action model == MayRoll then
-        ( { model | pending = True }, Session.send "roll" [] )
+{-| The board has caught up. If it is this player's move, say so.
+-}
+ready : Session -> Model -> ( Model, Cmd Msg )
+ready session model =
+    let
+        seq =
+            latest model |> Maybe.map .seq |> Maybe.withDefault -1
 
-    else
+        say =
+            Session.speak session { who = Nothing, after = True }
+    in
+    if seq == model.announced then
         ( model, Cmd.none )
 
+    else
+        case action model of
+            MayRoll ->
+                ( { model | announced = seq }
+                , Cmd.batch
+                    [ say
+                        (if session.rolls < 3 then
+                            pick session.lang "आपकी बारी है। पासा फेंकिए।" "Your turn. Roll the die."
 
-move : Int -> Model -> ( Model, Cmd Msg )
-move pawn model =
-    case action model of
-        MayMove legal ->
-            if List.member pawn legal then
-                ( { model | pending = True }, Session.send "move" [ ( "pawn", E.int pawn ) ] )
+                         else
+                            pick session.lang "आपकी बारी" "Your turn"
+                        )
+                    , later 9000 (Waited seq)
+                    ]
+                )
 
-            else
+            MayMove _ ->
+                ( { model | announced = seq }
+                , Cmd.batch
+                    [ if session.choices < 2 then
+                        say (pick session.lang "जिस मोहरे को चलाना है, उसे छुइए।" "Touch the pawn you want to move.")
+
+                      else
+                        Cmd.none
+                    , later 9000 (Waited seq)
+                    ]
+                )
+
+            MustWait ->
                 ( model, Cmd.none )
 
-        _ ->
+
+{-| Halfway through a turn, someone gets impatient.
+-}
+hurry : Session -> Model -> ( Model, Cmd Msg )
+hurry session model =
+    let
+        some =
+            latest model |> Maybe.map relatives |> Maybe.withDefault []
+    in
+    case some |> List.drop (modBy (max 1 (List.length some)) (model.waits // 3)) |> List.head of
+        Just ( i, face ) ->
+            line session i face Hurry model
+
+        Nothing ->
+            ( model, Session.speak session { who = Nothing, after = True } (pick session.lang "आपकी बारी है" "It is your turn") )
+
+
+{-| Computer players at the table.
+-}
+relatives : Room -> List ( Int, Face )
+relatives room =
+    room.seats
+        |> List.indexedMap Tuple.pair
+        |> List.filterMap
+            (\( i, seat ) ->
+                if seat.computer then
+                    Just ( i, seat.face )
+
+                else
+                    Nothing
+            )
+
+
+react : Session -> Moment -> Model -> ( Model, Cmd Msg )
+react session moment model =
+    let
+        lang =
+            session.lang
+
+        w =
+            pick lang
+
+        room =
+            latest model
+
+        computer i =
+            room
+                |> Maybe.andThen (seatAt i)
+                |> Maybe.andThen
+                    (\seat ->
+                        if seat.computer then
+                            Just seat.face
+
+                        else
+                            Nothing
+                    )
+
+        me i =
+            Maybe.andThen .you room == Just i
+
+        chat i cue ( next, cmd ) =
+            case computer i of
+                Just face ->
+                    let
+                        ( talking, more ) =
+                            line session i face cue next
+                    in
+                    ( talking, Cmd.batch [ cmd, more ] )
+
+                Nothing ->
+                    ( next, cmd )
+
+        narrate words ( next, cmd ) =
+            ( next, Cmd.batch [ cmd, Session.speak session { who = Nothing, after = False } words ] )
+
+        -- Someone at the table who is not in the middle of this.
+        bystander taken =
+            room |> Maybe.map relatives |> Maybe.withDefault [] |> List.filter (\( i, _ ) -> not (List.member i taken)) |> List.head |> Maybe.map Tuple.first
+    in
+    case moment of
+        Landed seat 6 ->
+            shout (w "छक्का!" "Six!") True model
+                |> (if computer seat /= Nothing && modBy 2 model.count == 0 then
+                        chat seat RolledSix
+
+                    else
+                        narrate (Words.number lang 6)
+                   )
+
+        Landed _ value ->
+            shout (String.fromInt value) False model |> narrate (Words.number lang value)
+
+        ThreeSixes _ ->
+            shout (w "तीन छक्के! बारी गई" "Three sixes! Turn lost") True model |> narrate (w "तीन छक्के, बारी गई" "Three sixes, turn lost")
+
+        Took seat other ->
+            shout
+                (if me seat then
+                    w "वाह! काट दिया!" "Got one!"
+
+                 else if me other then
+                    w "अरे! मोहरा कट गया" "Oh no! Captured"
+
+                 else
+                    w "काट दिया!" "Captured!"
+                )
+                True
+                model
+                |> (if computer seat /= Nothing then
+                        chat seat Captured
+
+                    else if computer other /= Nothing then
+                        chat other WasCaptured
+
+                    else
+                        narrate
+                            (if me seat then
+                                w "वाह! काट दिया!" "Got one!"
+
+                             else
+                                w "मोहरा कट गया" "Captured"
+                            )
+                   )
+
+        GotHome seat ->
+            shout (w "घर पहुँचा!" "Home!") True model
+                |> (if computer seat /= Nothing then
+                        chat seat ReachedHome
+
+                    else
+                        case ( me seat, bystander [ seat ] ) of
+                            ( True, Just i ) ->
+                                chat i Praise
+
+                            _ ->
+                                narrate (w "मोहरा घर पहुँच गया" "Pawn home")
+                   )
+
+        Placed seat 1 ->
+            shout
+                (if me seat then
+                    w "आपकी जीत!" "You win!"
+
+                 else
+                    w "जीत!" "Winner!"
+                )
+                True
+                model
+                |> (if computer seat /= Nothing then
+                        chat seat Won
+
+                    else if me seat then
+                        narrate (w "बधाई हो! आपकी जीत हुई!" "Congratulations! You won!")
+
+                    else
+                        narrate (w "खेल ख़त्म" "Game over")
+                   )
+
+        Placed _ _ ->
             ( model, Cmd.none )
+
+        Stuck _ ->
+            ( model, Cmd.none )
+
+        CameOut _ ->
+            ( model, Cmd.none )
+
+
+shout : String -> Bool -> Model -> ( Model, Cmd Msg )
+shout words big model =
+    ( { model | shout = Just { id = model.count, text = words, big = big }, count = model.count + 1 }
+    , later
+        (if big then
+            1700
+
+         else
+            1000
+        )
+        (ShoutFaded model.count)
+    )
+
+
+line : Session -> Int -> Face -> Cue -> Model -> ( Model, Cmd Msg )
+line session seat face cue model =
+    let
+        words =
+            Family.says session.lang face cue model.lines
+
+        ( next, cmd ) =
+            utter seat words { model | lines = model.lines + 1 }
+    in
+    ( next, Cmd.batch [ cmd, Session.speak session { who = Just face, after = False } words ] )
+
+
+utter : Int -> String -> Model -> ( Model, Cmd Msg )
+utter seat words model =
+    ( { model | bubble = Just { id = model.count, seat = seat, text = words }, count = model.count + 1 }
+    , later 3800 (BubbleFaded model.count)
+    )
+
+
+roll : Session -> Model -> ( Model, Session, Cmd Msg )
+roll session model =
+    if action model == MayRoll then
+        let
+            next =
+                { session | rolls = session.rolls + 1 }
+        in
+        ( { model | pending = True, reacting = False }
+        , next
+        , Cmd.batch
+            [ Session.send "roll" []
+            , if next.rolls <= 10 then
+                Session.save next
+
+              else
+                Cmd.none
+            ]
+        )
+
+    else
+        ( model, session, Cmd.none )
+
+
+move : Session -> Int -> Model -> ( Model, Session, Cmd Msg )
+move session pawn model =
+    case action model of
+        MayMove options ->
+            if List.any (\o -> o.pawn == pawn) options then
+                let
+                    next =
+                        { session | choices = session.choices + 1 }
+                in
+                ( { model | pending = True, reacting = False }
+                , next
+                , Cmd.batch
+                    [ Session.send "move" [ ( "pawn", E.int pawn ) ]
+                    , if next.choices <= 5 then
+                        Session.save next
+
+                      else
+                        Cmd.none
+                    ]
+                )
+
+            else
+                ( model, session, Cmd.none )
+
+        _ ->
+            ( model, session, Cmd.none )
 
 
 type Incoming
@@ -396,37 +859,61 @@ board model =
                     idle =
                         Board.idle
 
-                    colors r =
-                        List.filterMap .color r.seats
-
                     position r =
                         { seq = r.seq
                         , events = r.events
-                        , colors = colors r
+                        , colors = List.filterMap .color r.seats
                         , pawns = r.pawns
                         , turn = r.turn
                         , dice = r.dice
                         , playing = r.status == Playing
                         }
+
+                    offered options =
+                        let
+                            distinct =
+                                choices options
+
+                            number option =
+                                if List.length distinct < 2 then
+                                    0
+
+                                else
+                                    distinct
+                                        |> List.indexedMap Tuple.pair
+                                        |> List.filter (\( _, o ) -> o.pawn == option.pawn)
+                                        |> List.head
+                                        |> Maybe.map (Tuple.first >> (+) 1)
+                                        |> Maybe.withDefault 0
+                        in
+                        List.map
+                            (\o -> { pawn = o.pawn, to = o.to, captures = not (List.isEmpty o.hits), label = number o })
+                            options
                 in
                 { idle
                     | key = room.code
                     , positions = model.history |> List.filter (\r -> r.status /= Lobby) |> List.reverse |> List.map position
-                    , view = room.you |> Maybe.andThen (\i -> room.seats |> List.drop i |> List.head) |> Maybe.andThen .color
+                    , view = myColor room
                     , seat = Maybe.withDefault -1 room.you
                     , roll = action model == MayRoll
-                    , legal =
+                    , options =
                         case action model of
-                            MayMove legal ->
-                                legal
+                            MayMove options ->
+                                offered options
 
                             _ ->
                                 []
+                    , dolls = List.map (\seat -> { face = seat.face, look = seat.look }) room.seats
                     , showcase = False
                 }
 
         Nothing ->
             Board.idle
+
+
+myColor : Room -> Maybe Game.Color
+myColor room =
+    room.you |> Maybe.andThen (\i -> seatAt i room) |> Maybe.andThen .color
 
 
 
@@ -435,17 +922,29 @@ board model =
 
 view : Session -> Model -> Html Msg
 view session model =
+    let
+        w =
+            pick session.lang
+    in
     case ( model.link, shown model ) of
         ( Missing, _ ) ->
             Html.main_ [ A.class "centre" ]
-                [ Ui.notice "This room is gone"
-                    [ Html.p [] [ text "Check the code, or start a new game. Empty rooms close after two hours." ]
-                    , Ui.linkButton { label = "New game", class = "primary", href = Route.toString Route.Home }
+                [ Ui.notice (w "यह खेल अब नहीं है" "This game is gone")
+                    [ Html.p [] [ text (w "कोड एक बार देख लें, या नया खेल शुरू करें। ख़ाली खेल दो घंटे बाद बंद हो जाता है।" "Check the code, or start a new game. Empty games close after two hours.") ]
+                    , Ui.linkButton { label = w "नया खेल" "New game", class = "primary", href = Route.toString Route.Home }
                     ]
                 ]
 
+        ( Introducing, _ ) ->
+            Html.main_ [ A.class "centre" ]
+                [ Ui.notice (w "आइए, लूडो खेलें!" "Come, let us play Ludo!")
+                    (List.map (Html.map ProfileMsg) (Profile.view { voice = False } session)
+                        ++ [ Ui.button { label = w "आगे बढ़ें" "Continue", class = "primary", onPress = Just PressedJoin } ]
+                    )
+                ]
+
         ( _, Nothing ) ->
-            Html.main_ [ A.class "centre" ] [ Ui.notice "Joining the room…" [] ]
+            Html.main_ [ A.class "centre" ] [ Ui.notice (w "खेल में जा रहे हैं…" "Joining the game…") [] ]
 
         ( _, Just room ) ->
             case room.status of
@@ -453,60 +952,86 @@ view session model =
                     viewLobby session model room
 
                 _ ->
-                    viewGame model room
+                    viewGame session model room
+
+
+inviteUrl : Session -> Model -> String
+inviteUrl session model =
+    session.origin ++ Route.toString (Route.Room model.code)
+
+
+invitationText : Lang -> String
+invitationText lang =
+    pick lang "आइए, मेरे साथ लूडो खेलिए! इस लिंक को दबाइए:" "Come and play Ludo with me! Tap this link:"
 
 
 viewLobby : Session -> Model -> Room -> Html Msg
 viewLobby session model room =
     let
-        missing =
-            room.size - List.length room.seats
+        w =
+            pick session.lang
+
+        here =
+            List.length room.seats
     in
     Html.main_ [ A.class "centre" ]
-        [ Html.section [ A.class "panel lobby" ]
-            [ Html.h2 [] [ text "Invite your friends" ]
-            , Html.p [ A.class "code", A.attribute "aria-label" ("Room code " ++ String.join " " (String.split "" room.code)) ]
-                [ text room.code ]
-            , Html.button [ A.type_ "button", A.class "button primary", onClick PressedShare ]
-                [ Ui.icon Share
-                , text
-                    (if model.copied then
-                        "Link copied"
-
-                     else
-                        "Share invite link"
-                    )
+        [ Html.section [ A.class "panel notice lobby" ]
+            [ Html.h2 [] [ text (w "अपनों को बुलाएँ" "Invite your people") ]
+            , Html.a
+                [ A.class "button big whatsapp"
+                , A.href ("https://wa.me/?text=" ++ Url.percentEncode (invitationText session.lang ++ " " ++ inviteUrl session model))
+                , A.target "_blank"
+                , A.rel "noopener"
+                ]
+                [ Ui.icon Chat
+                , Html.span []
+                    [ Html.strong [] [ text (w "WhatsApp पर भेजें" "Send on WhatsApp") ]
+                    , Html.small [] [ text (w "फिर इसी पन्ने पर लौट आएँ" "Then come back to this page") ]
+                    ]
                 ]
             , Html.ul [ A.class "seats" ]
-                (List.indexedMap (viewLobbySeat room) room.seats
-                    ++ List.repeat missing
-                        (Html.li [ A.class "empty" ] [ Ui.pawn Nothing, Html.span [] [ text "Waiting for a player" ] ])
+                (List.indexedMap (viewLobbySeat session.lang room) room.seats
+                    ++ List.repeat (room.size - here)
+                        (Html.li [ A.class "empty" ] [ Ui.icon People, Html.span [] [ text (w "इंतज़ार है…" "Waiting…") ] ])
                 )
-            , if room.host && List.length room.seats >= 2 then
+            , if room.host && here >= 2 then
                 Ui.button
-                    { label = "Start with " ++ String.fromInt (List.length room.seats) ++ " players"
-                    , class = "secondary"
+                    { label = w (String.fromInt here ++ " लोगों के साथ शुरू करें") ("Start with " ++ String.fromInt here ++ " players")
+                    , class = "primary"
                     , onPress = Just PressedStart
                     }
 
               else
-                Html.p [ A.class "hint" ] [ text "The game starts by itself once every seat is taken." ]
-            , Html.button [ A.type_ "button", A.class "text-button", onClick PressedBack ] [ text "Leave room" ]
+                Html.p [ A.class "hint" ] [ text (w "सबके आते ही खेल अपने आप शुरू होगा।" "The game starts on its own once everyone has come.") ]
+            , Html.p [ A.class "code" ]
+                [ Html.span [] [ text (w "खेल का कोड " "Game code ") ], Html.strong [] [ text room.code ] ]
+            , Html.div [ A.class "row" ]
+                [ Html.button [ A.type_ "button", A.class "text-button", onClick PressedShare ]
+                    [ text
+                        (if model.copied then
+                            w "लिंक कॉपी हो गया" "Link copied"
+
+                         else
+                            w "और तरह से भेजें" "Send another way"
+                        )
+                    ]
+                , Html.button [ A.type_ "button", A.class "text-button", onClick PressedBack ] [ text (w "वापस जाएँ" "Go back") ]
+                ]
             ]
         ]
 
 
-viewLobbySeat : Room -> Int -> Seat -> Html Msg
-viewLobbySeat room i seat =
+viewLobbySeat : Lang -> Room -> Int -> Seat -> Html Msg
+viewLobbySeat lang room i seat =
     Html.li [ A.classList [ ( "away", not seat.online ) ] ]
-        [ Ui.pawn Nothing
+        [ Ui.portrait seat.face
         , Html.span []
-            [ text seat.name
+            [ text (Game.nameOf lang seat)
             , if room.you == Just i then
-                Html.small [] [ text " you" ]
+                Html.small [] [ text (pick lang " (आप)" " (you)") ]
 
               else if not seat.online then
-                Html.small [] [ text " away" ]
+                Html.small [] [ text (pick lang " (अभी नहीं हैं)" " (away)") ]
 
               else
                 text ""
@@ -514,130 +1039,222 @@ viewLobbySeat room i seat =
         ]
 
 
-viewGame : Model -> Room -> Html Msg
-viewGame model room =
+viewGame : Session -> Model -> Room -> Html Msg
+viewGame session model room =
     let
-        me =
-            Maybe.withDefault 0 room.you
-
-        seats =
-            List.indexedMap Tuple.pair room.seats
-
-        -- Others in turn order, starting with whoever plays after you.
-        others =
-            List.filter (\( i, _ ) -> i > me) seats ++ List.filter (\( i, _ ) -> i < me) seats
-
-        mine =
-            List.filter (\( i, _ ) -> i == me) seats
-
-        chip ( i, seat ) =
-            viewChip model room i seat
+        w =
+            pick session.lang
     in
     Html.main_ [ A.class "game" ]
         [ Html.header [ A.class "game-top" ]
-            [ Ui.iconButton { label = "Leave game", icon = Back, onPress = PressedBack }
-            , Html.div [ A.class "chips" ] (List.map chip others)
-            ]
+            [ Ui.iconButton { label = w "खेल छोड़ें" "Leave game", icon = Back, onPress = PressedBack } ]
+        , Html.div [ A.class "table" ] (List.indexedMap (viewPlate session model room) room.seats)
+        , Html.Keyed.node "div"
+            [ A.class "shouts", A.attribute "aria-hidden" "true" ]
+            (case model.shout of
+                Just s ->
+                    [ ( String.fromInt s.id, Html.span [ A.classList [ ( "big", s.big ) ] ] [ text s.text ] ) ]
+
+                Nothing ->
+                    []
+            )
         , if model.link /= Connected then
-            Html.p [ A.class "banner", A.attribute "role" "status" ] [ text "Connection lost. Getting you back in…" ]
+            Html.p [ A.class "banner", A.attribute "role" "status" ]
+                [ text (w "इंटरनेट टूट गया। दोबारा जोड़ रहे हैं…" "Connection lost. Getting you back in…") ]
 
           else
             text ""
+        , viewHand session model
         , Html.footer [ A.class "game-bottom" ]
-            [ Html.p [ A.class "status", A.attribute "aria-live" "polite" ] [ text (narrate model room) ]
-            , Html.div [ A.class "dock" ]
-                (List.map chip mine
-                    ++ (case room.you of
-                            Just _ ->
-                                [ viewControls model room ]
+            [ Html.p [ A.class "status", A.attribute "aria-live" "polite" ] [ text (caption session model room) ]
+            , case room.you of
+                Just _ ->
+                    viewControls session model room
 
-                            Nothing ->
-                                [ Html.p [ A.class "hint" ] [ text "You are watching" ] ]
-                       )
-                )
+                Nothing ->
+                    Html.p [ A.class "hint" ] [ text (w "आप खेल देख रहे हैं" "You are watching") ]
             ]
         , if model.leaving then
-            Html.div [ A.class "overlay" ]
-                [ Ui.notice "Leave this game?"
-                    [ Html.p [] [ text "A bot will play for you. You can come back with the same link while the game is on." ]
-                    , Ui.button { label = "Keep playing", class = "primary", onPress = Just PressedStay }
-                    , Ui.button { label = "Leave game", class = "secondary", onPress = Just ConfirmedLeave }
+            Ui.sheet { onClose = PressedStay, closeLabel = w "खेलते रहें" "Keep playing" }
+                [ Html.h2 [] [ text (w "खेल छोड़ना है?" "Leave this game?") ]
+                , Html.p []
+                    [ text
+                        (if room.solo then
+                            w "यह खेल यहीं ख़त्म हो जाएगा।" "This game will end here."
+
+                         else
+                            w "आपकी जगह कंप्यूटर खेलेगा। खेल चलने तक इसी लिंक से लौट सकते हैं।" "The computer will play for you. You can come back with the same link while the game is on."
+                        )
                     ]
+                , Ui.button { label = w "खेलते रहें" "Keep playing", class = "primary", onPress = Just PressedStay }
+                , Ui.button { label = w "खेल छोड़ें" "Leave game", class = "secondary", onPress = Just ConfirmedLeave }
                 ]
 
           else if room.status == Done then
-            viewResult model room
+            viewResult session model room
 
           else
             text ""
         ]
 
 
-viewControls : Model -> Room -> Html Msg
-viewControls model room =
+{-| A hand that shows a newcomer where to tap, on the first few turns only.
+-}
+viewHand : Session -> Model -> Html msg
+viewHand session model =
     let
-        mySeatIsBot =
-            room.you |> Maybe.andThen (\i -> List.head (List.drop i room.seats)) |> Maybe.map .bot |> Maybe.withDefault False
+        hand place =
+            Html.div [ A.class ("hand " ++ place), A.attribute "aria-hidden" "true" ] [ text "👆" ]
+    in
+    case action model of
+        MayRoll ->
+            if session.rolls < 3 then
+                hand "at-button"
+
+            else
+                text ""
+
+        MayMove _ ->
+            if session.choices < 2 then
+                hand "at-pawn"
+
+            else
+                text ""
+
+        MustWait ->
+            text ""
+
+
+viewControls : Session -> Model -> Room -> Html Msg
+viewControls session model room =
+    let
+        w =
+            pick session.lang
+
+        mine =
+            room.you |> Maybe.andThen (\i -> seatAt i room)
+
+        rollButton onPress =
+            Html.button
+                (A.type_ "button"
+                    :: A.class "button primary roll"
+                    :: (case onPress of
+                            Just msg ->
+                                [ onClick msg ]
+
+                            Nothing ->
+                                [ A.disabled True ]
+                       )
+                )
+                [ text (w "पासा फेंकें" "Roll") ]
     in
     Html.div [ A.class "controls" ]
-        [ Html.div [ A.class "react" ]
-            [ Ui.iconButton { label = "Send a reaction", icon = Smile, onPress = ToggledReactions }
-            , if model.reacting then
-                Html.div [ A.class "reaction-menu" ]
-                    (List.indexedMap
-                        (\i ( emoji, name ) ->
-                            Html.button [ A.type_ "button", A.attribute "aria-label" name, onClick (Reacted i) ] [ text emoji ]
-                        )
-                        emojis
-                    )
+        [ if room.solo then
+            text ""
 
-              else
-                text ""
-            ]
-        , if mySeatIsBot && room.status == Playing then
-            Ui.button { label = "Take back over", class = "primary roll", onPress = Just PressedResume }
+          else
+            Html.div [ A.class "react" ]
+                [ Ui.iconButton { label = w "कुछ कहें" "Say something", icon = Smile, onPress = ToggledReactions }
+                , if model.reacting then
+                    viewReactions session.lang
+
+                  else
+                    text ""
+                ]
+        , if (Maybe.map .bot mine |> Maybe.withDefault False) && room.status == Playing then
+            Ui.button { label = w "अब मुझे खेलने दें" "Let me play", class = "primary roll", onPress = Just PressedResume }
 
           else
             case action model of
                 MayRoll ->
-                    Ui.button { label = "Roll", class = "primary roll", onPress = Just PressedRoll }
+                    rollButton (Just PressedRoll)
 
-                MayMove legal ->
-                    Html.div [ A.class "choices", A.attribute "role" "group", A.attribute "aria-label" "Choose a pawn to move" ]
-                        (List.map
-                            (\pawn ->
-                                Html.button [ A.type_ "button", A.class "choice", onClick (PressedPawn pawn) ]
-                                    [ text (describePawn room pawn) ]
+                MayMove options ->
+                    let
+                        distinct =
+                            choices options
+                    in
+                    Html.div [ A.class "choices", A.attribute "role" "group", A.attribute "aria-label" (w "मोहरा चुनें" "Choose a pawn to move") ]
+                        (List.indexedMap
+                            (\i option ->
+                                Html.button [ A.type_ "button", A.class "choice", onClick (PressedPawn option.pawn) ]
+                                    [ if List.length distinct > 1 then
+                                        Html.b [] [ text (String.fromInt (i + 1)) ]
+
+                                      else
+                                        text ""
+                                    , Html.span [] [ text (describe session.lang room option) ]
+                                    ]
                             )
-                            legal
+                            distinct
                         )
 
                 MustWait ->
-                    Ui.button { label = "Roll", class = "primary roll", onPress = Nothing }
+                    rollButton Nothing
         ]
 
 
-{-| Short label for a pawn button: where it stands.
+viewReactions : Lang -> Html Msg
+viewReactions lang =
+    Html.div [ A.class "reaction-menu" ]
+        [ Html.div [ A.class "emojis" ]
+            (List.indexedMap
+                (\i ( emoji, ( hindi, english ) ) ->
+                    Html.button [ A.type_ "button", A.attribute "aria-label" (pick lang hindi english), onClick (Reacted i) ] [ text emoji ]
+                )
+                emojis
+            )
+        , Html.div [ A.class "phrases" ]
+            (List.indexedMap
+                (\i ( hindi, english ) ->
+                    Html.button [ A.type_ "button", onClick (Reacted (i + List.length emojis)) ] [ text (pick lang hindi english) ]
+                )
+                phrases
+            )
+        ]
+
+
+{-| What a move would do, in the fewest words.
 -}
-describePawn : Room -> Int -> String
-describePawn room pawn =
+describe : Lang -> Room -> Option -> String
+describe lang room option =
     let
-        at =
-            room.you
-                |> Maybe.andThen (\i -> List.head (List.drop i room.pawns))
-                |> Maybe.andThen (List.drop pawn >> List.head)
-                |> Maybe.withDefault Game.yard
+        w =
+            pick lang
     in
-    if at == Game.yard then
-        "Bring out"
+    case option.hits of
+        victim :: _ ->
+            let
+                name =
+                    seatAt victim room |> Maybe.map (Game.nameOf lang) |> Maybe.withDefault ""
+            in
+            w (name ++ " को काटें") ("Take " ++ name)
 
-    else
-        String.fromInt (Game.home - at) ++ " to go"
+        [] ->
+            if option.to == Game.home then
+                w "घर पहुँचाएँ" "Bring home"
+
+            else if option.from == Game.yard then
+                w "बाहर निकालें" "Bring out"
+
+            else if option.to > 50 && option.from <= 50 then
+                w "घर की गली में" "Into the home lane"
+
+            else if option.safe && option.to <= 50 then
+                w "★ पर (सुरक्षित)" "To a safe ★"
+
+            else
+                Words.steps lang (option.to - option.from)
 
 
-viewChip : Model -> Room -> Int -> Seat -> Html Msg
-viewChip model room i seat =
+{-| A player's name plate, placed beside their doll by the board; see BoardScene.publish.
+-}
+viewPlate : Session -> Model -> Room -> Int -> Seat -> Html Msg
+viewPlate session model room i seat =
     let
+        w =
+            pick session.lang
+
         active =
             room.status == Playing && room.turn == i
 
@@ -646,40 +1263,83 @@ viewChip model room i seat =
 
         note =
             if seat.place > 0 then
-                Game.ordinal seat.place
+                Words.ordinal session.lang seat.place
 
-            else if seat.bot then
-                "bot"
-
-            else if room.you == Just i then
-                "you"
+            else if seat.bot && not seat.computer then
+                w "कंप्यूटर" "computer"
 
             else
                 ""
+
+        corner =
+            seat.color
+                |> Maybe.map (Game.corner (myColor room))
+                |> Maybe.map
+                    (\c ->
+                        case c of
+                            NearLeft ->
+                                "near left"
+
+                            FarLeft ->
+                                "far left"
+
+                            FarRight ->
+                                "far right"
+
+                            NearRight ->
+                                "near right"
+                    )
+                |> Maybe.withDefault "far left"
+
+        at name =
+            [ A.attribute "style"
+                ("--x: var(--" ++ name ++ String.fromInt i ++ "-x); --y: var(--" ++ name ++ String.fromInt i ++ "-y); --plate-y: var(--s" ++ String.fromInt i ++ "-y)")
+            ]
     in
-    Html.div
-        [ A.class ("chip " ++ Game.colorClass seat.color)
-        , A.classList [ ( "active", active ), ( "bot", seat.bot ) ]
-        ]
-        [ Ui.pawn seat.color
-        , Html.div [ A.class "chip-text" ]
-            [ Html.span [ A.class "name" ] [ text seat.name ]
-            , Html.span [ A.class "progress", A.attribute "aria-label" (String.fromInt finished ++ " of 4 pawns home") ]
-                (List.map (\n -> Html.i [ A.classList [ ( "in", n <= finished ) ] ] []) (List.range 1 4)
+    Html.div [ A.class (corner ++ " " ++ Game.colorClass seat.color) ]
+        [ Html.div (A.classList [ ( "plate", True ), ( "active", active ) ] :: at "s")
+            [ Html.span [ A.class "name" ]
+                [ text
+                    (if room.you == Just i then
+                        w "आप" "You"
+
+                     else
+                        Game.nameOf session.lang seat
+                    )
+                ]
+            , Html.span
+                [ A.class "progress"
+                , A.attribute "aria-label"
+                    (w
+                        (String.fromInt room.each ++ " में से " ++ String.fromInt finished ++ " मोहरे घर पहुँचे")
+                        (String.fromInt finished ++ " of " ++ String.fromInt room.each ++ " pawns home")
+                    )
+                ]
+                (List.map (\n -> Html.i [ A.classList [ ( "in", n <= finished ) ] ] []) (List.range 1 room.each)
                     ++ [ Html.small [] [ text note ] ]
                 )
-            ]
-        , if active && not seat.bot then
-            viewTimer model room
+            , if active && not seat.bot then
+                viewTimer model room
 
-          else
-            text ""
+              else
+                text ""
+            ]
         , Html.Keyed.node "div"
-            [ A.class "bubbles" ]
+            (A.class "bubbles" :: at "b")
             (model.reactions
                 |> List.filter (\r -> r.seat == i)
                 |> List.map (\r -> ( String.fromInt r.id, Html.span [] [ text (emojiAt r.emoji) ] ))
             )
+        , case model.bubble of
+            Just bubble ->
+                if bubble.seat == i then
+                    Html.Keyed.node "div" (A.class "speech" :: at "b") [ ( String.fromInt bubble.id, Html.p [] [ text bubble.text ] ) ]
+
+                else
+                    text ""
+
+            Nothing ->
+                text ""
         ]
 
 
@@ -704,60 +1364,77 @@ viewTimer model room =
         )
 
 
-viewResult : Model -> Room -> Html Msg
-viewResult model room =
+viewResult : Session -> Model -> Room -> Html Msg
+viewResult session model room =
     let
+        w =
+            pick session.lang
+
         placed =
             room.seats |> List.indexedMap Tuple.pair |> List.sortBy (\( _, s ) -> s.place)
 
         won =
-            room.you |> Maybe.andThen (\i -> List.head (List.drop i room.seats)) |> Maybe.map (.place >> (==) 1) |> Maybe.withDefault False
+            room.you |> Maybe.andThen (\i -> seatAt i room) |> Maybe.map (.place >> (==) 1) |> Maybe.withDefault False
 
         winner =
-            placed |> List.head |> Maybe.map (Tuple.second >> .name) |> Maybe.withDefault ""
+            placed |> List.head |> Maybe.map (Tuple.second >> Game.nameOf session.lang) |> Maybe.withDefault ""
     in
-    Html.div [ A.class "overlay result" ]
+    Html.div [ A.classList [ ( "overlay result", True ), ( "at-once", room.abandoned ) ] ]
         [ Html.section [ A.class "panel notice" ]
             [ Html.h2 []
                 [ text
                     (if room.abandoned then
-                        "Game abandoned"
+                        w "खेल अधूरा रहा" "Game abandoned"
 
                      else if won then
-                        "You won!"
+                        w "बधाई! आपकी जीत हुई!" "Congratulations! You won!"
 
                      else
-                        winner ++ " won"
+                        w (winner ++ " की जीत हुई") (winner ++ " won")
                     )
                 ]
             , if room.abandoned then
-                Html.p [] [ text "Everyone left before it was finished." ]
+                Html.p [] [ text (w "सब लोग बीच में चले गए।" "Everyone left before it was finished.") ]
 
               else
                 Html.ol [ A.class "standings" ]
                     (List.map
                         (\( i, seat ) ->
                             Html.li [ A.classList [ ( "me", room.you == Just i ) ] ]
-                                [ Html.b [] [ text (Game.ordinal seat.place) ]
-                                , Ui.pawn seat.color
-                                , Html.span [] [ text seat.name ]
-                                , Html.small [] [ text (captures seat.captures) ]
+                                [ Html.b [] [ text (Words.ordinal session.lang seat.place) ]
+                                , Ui.portrait seat.face
+                                , Html.span []
+                                    [ text
+                                        (if room.you == Just i then
+                                            w "आप" "You"
+
+                                         else
+                                            Game.nameOf session.lang seat
+                                        )
+                                    ]
+                                , Html.small [] [ text (captures session.lang seat.captures) ]
                                 ]
                         )
                         placed
                     )
+            , case model.reward of
+                Just reward ->
+                    viewReward session reward
+
+                Nothing ->
+                    text ""
             , case ( room.rematch, room.you ) of
                 ( Just code, _ ) ->
-                    Ui.linkButton { label = "Join the rematch", class = "primary", href = Route.toString (Route.Room code) }
+                    Ui.linkButton { label = w "अगले खेल में जाएँ" "Join the next game", class = "primary", href = Route.toString (Route.Room code) }
 
                 ( Nothing, Just _ ) ->
                     Ui.button
                         { label =
                             if model.rematching then
-                                "Setting up…"
+                                w "तैयारी हो रही है…" "Setting up…"
 
                             else
-                                "Rematch"
+                                w "फिर से खेलें" "Play again"
                         , class = "primary"
                         , onPress =
                             if model.rematching then
@@ -769,40 +1446,117 @@ viewResult model room =
 
                 _ ->
                     text ""
-            , Ui.linkButton { label = "Watch the replay", class = "secondary", href = Route.toString (Route.Replay room.code) }
-            , Html.a [ A.class "text-button", A.href (Route.toString Route.Home) ] [ text "Back to start" ]
+            , Html.div [ A.class "row" ]
+                [ Html.a [ A.class "text-button", A.href (Route.toString (Route.Replay room.code)) ] [ text (w "खेल दोबारा देखें" "Watch it again") ]
+                , Html.a [ A.class "text-button", A.href (Route.toString Route.Home) ] [ text (w "शुरुआत पर जाएँ" "Back to start") ]
+                ]
             ]
         ]
 
 
-captures : Int -> String
-captures n =
-    if n == 1 then
-        "1 capture"
+viewReward : Session -> Reward -> Html Msg
+viewReward session reward =
+    let
+        w =
+            pick session.lang
+    in
+    Html.div [ A.class "reward" ]
+        [ Html.p [ A.class "gift" ]
+            (List.repeat reward.lamps Ui.lamp
+                ++ [ text
+                        (if reward.lamps == 1 then
+                            w "एक दीया मिला" "You earned a lamp"
+
+                         else
+                            w (String.fromInt reward.lamps ++ " दीये मिले") ("You earned " ++ String.fromInt reward.lamps ++ " lamps")
+                        )
+                   ]
+            )
+        , case reward.item of
+            Just item ->
+                Html.div [ A.class "unlocked" ]
+                    [ Html.img [ A.src (Treasure.picture item), A.alt "" ] []
+                    , Html.span []
+                        [ Html.small [] [ text (w "नया मिला!" "New!") ]
+                        , Html.strong [] [ text (Treasure.name session.lang item) ]
+                        ]
+                    , if Treasure.chosen session item then
+                        Html.small [] [ text (w "✓ लग गया" "✓ In use") ]
+
+                      else
+                        Ui.button { label = w "लगाएँ" "Use it", class = "secondary", onPress = Just (PickedItem item) }
+                    ]
+
+            Nothing ->
+                case Treasure.promise session of
+                    Just promise ->
+                        Html.p [ A.class "hint" ] [ text promise ]
+
+                    Nothing ->
+                        text ""
+        ]
+
+
+captures : Lang -> Int -> String
+captures lang n =
+    if n == 0 then
+        ""
 
     else
-        String.fromInt n ++ " captures"
+        pick lang
+            (String.fromInt n
+                ++ (if n == 1 then
+                        " मोहरा काटा"
+
+                    else
+                        " मोहरे काटे"
+                   )
+            )
+            (String.fromInt n
+                ++ (if n == 1 then
+                        " capture"
+
+                    else
+                        " captures"
+                   )
+            )
 
 
-narrate : Model -> Room -> String
-narrate model room =
+{-| One plain sentence about what is going on.
+-}
+caption : Session -> Model -> Room -> String
+caption session model room =
     let
-        name i =
-            if room.you == Just i then
-                "You"
+        w =
+            pick session.lang
 
-            else
-                room.seats |> List.drop i |> List.head |> Maybe.map .name |> Maybe.withDefault "Someone"
+        mine i =
+            room.you == Just i
+
+        name i =
+            seatAt i room |> Maybe.map (Game.nameOf session.lang) |> Maybe.withDefault ""
 
         lost =
             List.filterMap
                 (\event ->
                     case event of
                         LostTurn seat "three" ->
-                            Just (name seat ++ " rolled a third 6 and lost the turn. ")
+                            Just
+                                (if mine seat then
+                                    w "तीसरा 6 आया, बारी गई। " "A third 6. You lost the turn. "
+
+                                 else
+                                    w (name seat ++ " की तीन 6 पर बारी गई। ") (name seat ++ " lost the turn on a third 6. ")
+                                )
 
                         LostTurn seat _ ->
-                            Just (name seat ++ " had no move. ")
+                            Just
+                                (if mine seat then
+                                    w "आपकी कोई चाल नहीं थी। " "You had no move. "
+
+                                 else
+                                    w (name seat ++ " की कोई चाल नहीं। ") (name seat ++ " had no move. ")
+                                )
 
                         _ ->
                             Nothing
@@ -810,40 +1564,94 @@ narrate model room =
                 room.events
                 |> String.concat
 
+        -- Why the same player goes again.
+        again =
+            room.events
+                |> List.filterMap
+                    (\event ->
+                        case event of
+                            Moved m ->
+                                if m.seat /= room.turn then
+                                    Nothing
+
+                                else if not (List.isEmpty m.captured) then
+                                    Just (w "मोहरा काटा! " "Captured! ")
+
+                                else if m.to == Game.home then
+                                    Just (w "घर पहुँचा! " "Home! ")
+
+                                else
+                                    Just (w "6 आया था। " "You rolled a 6. ")
+
+                            _ ->
+                                Nothing
+                    )
+                |> List.head
+
         caughtUp =
             (latest model |> Maybe.map .seq) == Just room.seq
     in
     if room.status /= Playing then
         ""
 
-    else if room.you == Just room.turn then
+    else if mine room.turn then
         case room.phase of
             ToRoll ->
-                lost ++ "Your turn"
+                case again of
+                    Just why ->
+                        why ++ w "फिर से फेंकिए!" "Roll again!"
+
+                    Nothing ->
+                        lost ++ w "आपकी बारी है" "Your turn"
 
             _ ->
                 if caughtUp then
-                    "You rolled " ++ String.fromInt room.dice ++ ". Choose a pawn"
+                    w (String.fromInt room.dice ++ " आया। चमकता मोहरा छुइए") ("You rolled " ++ String.fromInt room.dice ++ ". Touch a glowing pawn")
 
                 else
-                    "You rolled " ++ String.fromInt room.dice
+                    w (String.fromInt room.dice ++ " आया") ("You rolled " ++ String.fromInt room.dice)
 
     else
         lost
-            ++ name room.turn
             ++ (if room.phase == ToMove then
-                    " rolled " ++ String.fromInt room.dice
+                    w (name room.turn ++ " का " ++ String.fromInt room.dice ++ " आया") (name room.turn ++ " rolled " ++ String.fromInt room.dice)
 
                 else
-                    " is rolling"
+                    w (name room.turn ++ " की बारी") (name room.turn ++ "'s turn")
                )
 
 
-emojis : List ( String, String )
+emojis : List ( String, ( String, String ) )
 emojis =
-    [ ( "👏", "Applause" ), ( "😂", "Laugh" ), ( "😮", "Surprise" ), ( "😢", "Cry" ), ( "😡", "Angry" ), ( "🔥", "Fire" ), ( "🍀", "Lucky" ), ( "👋", "Wave" ) ]
+    [ ( "👏", ( "ताली", "Applause" ) )
+    , ( "😂", ( "हँसी", "Laugh" ) )
+    , ( "😮", ( "हैरानी", "Surprise" ) )
+    , ( "😢", ( "दुख", "Cry" ) )
+    , ( "😡", ( "ग़ुस्सा", "Angry" ) )
+    , ( "🔥", ( "कमाल", "Fire" ) )
+    , ( "🍀", ( "शुभकामना", "Good luck" ) )
+    , ( "👋", ( "नमस्ते", "Hello" ) )
+    ]
+
+
+{-| Sent as numbers after the emoji. The server allows six; see REACTION\_COUNT in worker/room.ts.
+-}
+phrases : List ( String, String )
+phrases =
+    [ ( "वाह! क्या बात है!", "Wow, well played!" )
+    , ( "अरे बाप रे!", "Oh my!" )
+    , ( "जल्दी चलिए!", "Hurry up!" )
+    , ( "बच गए!", "That was close!" )
+    , ( "अब मेरी बारी देखो!", "Now watch me!" )
+    , ( "पहले चाय पी लीजिए!", "Have some tea first!" )
+    ]
 
 
 emojiAt : Int -> String
 emojiAt i =
     emojis |> List.drop i |> List.head |> Maybe.map Tuple.first |> Maybe.withDefault ""
+
+
+phraseAt : Lang -> Int -> String
+phraseAt lang i =
+    phrases |> List.drop i |> List.head |> Maybe.map (\( hindi, english ) -> pick lang hindi english) |> Maybe.withDefault ""

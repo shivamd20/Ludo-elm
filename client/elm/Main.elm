@@ -12,10 +12,12 @@ import Page.Home as Home
 import Page.Match as Match
 import Page.Replay as Replay
 import Page.Room as Room
+import Page.Treasure as Treasure
 import Route
 import Session exposing (Session)
 import Ui exposing (Icon(..))
 import Url exposing (Url)
+import Words exposing (pick)
 
 
 type alias Model =
@@ -30,6 +32,7 @@ type Page
     | Match Match.Model
     | Room Room.Model
     | History History.Model
+    | Treasure
     | Replay Replay.Model
     | NotFound
 
@@ -44,6 +47,7 @@ type Msg
     | MatchMsg Match.Msg
     | RoomMsg Room.Msg
     | HistoryMsg History.Msg
+    | TreasureMsg Treasure.Msg
     | ReplayMsg Replay.Msg
 
 
@@ -64,7 +68,7 @@ init flags url key =
     let
         session =
             D.decodeValue Session.decoder flags
-                |> Result.withDefault { token = "", name = "Player", muted = False, origin = "" }
+                |> Result.withDefault Session.blank
     in
     open url { key = key, session = session, page = NotFound }
 
@@ -90,6 +94,9 @@ open url model =
 
         Just Route.History ->
             offline (go History HistoryMsg (History.init model.session))
+
+        Just Route.Treasure ->
+            offline ( { model | page = Treasure }, Cmd.none )
 
         Just (Route.Replay code) ->
             offline (go Replay ReplayMsg (Replay.init code))
@@ -144,13 +151,24 @@ update msg model =
             ( { model | page = Home next, session = session }, Cmd.map HomeMsg cmd )
 
         ( MatchMsg sub, Match page ) ->
-            with Match MatchMsg (Match.update model.key sub page)
+            with Match MatchMsg (Match.update model.key model.session sub page)
 
         ( RoomMsg sub, Room page ) ->
-            with Room RoomMsg (Room.update model.key model.session sub page)
+            let
+                ( next, session, cmd ) =
+                    Room.update model.key model.session sub page
+            in
+            ( { model | page = Room next, session = session }, Cmd.map RoomMsg cmd )
 
         ( HistoryMsg sub, History page ) ->
             with History HistoryMsg (History.update model.session sub page)
+
+        ( TreasureMsg sub, Treasure ) ->
+            let
+                ( session, cmd ) =
+                    Treasure.update sub model.session
+            in
+            ( { model | session = session }, Cmd.map TreasureMsg cmd )
 
         ( ReplayMsg sub, Replay page ) ->
             with Replay ReplayMsg (Replay.update model.session sub page)
@@ -179,6 +197,9 @@ subscriptions model =
 view : Model -> Browser.Document Msg
 view model =
     let
+        w =
+            pick model.session.lang
+
         ( name, title, content ) =
             viewPage model
     in
@@ -187,15 +208,15 @@ view model =
         [ -- The board stays mounted across pages, so the 3D scene is only built once.
           Html.Keyed.node "div"
             [ A.class ("app on-" ++ name) ]
-            [ ( "board", Html.map FromBoard (Board.view model.session.muted (boardConfig model.page)) )
+            [ ( "board", Html.map FromBoard (Board.view model.session (boardConfig model.session model.page)) )
             , ( "sound"
               , Html.div [ A.class "sound" ]
                     [ Ui.iconButton
                         (if model.session.muted then
-                            { label = "Turn sound on", icon = Muted, onPress = ToggledSound }
+                            { label = w "आवाज़ चालू करें" "Turn sound on", icon = Muted, onPress = ToggledSound }
 
                          else
-                            { label = "Turn sound off", icon = Sound, onPress = ToggledSound }
+                            { label = w "आवाज़ बंद करें" "Turn sound off", icon = Sound, onPress = ToggledSound }
                         )
                     ]
               )
@@ -205,8 +226,8 @@ view model =
     }
 
 
-boardConfig : Page -> Board.Config
-boardConfig page =
+boardConfig : Session -> Page -> Board.Config
+boardConfig session page =
     case page of
         Room room ->
             Room.board room
@@ -215,34 +236,60 @@ boardConfig page =
             Replay.board replay
 
         _ ->
-            Board.idle
+            let
+                idle =
+                    Board.idle
+            in
+            -- The player's own doll sits with the pawns they have chosen.
+            { idle
+                | dolls =
+                    List.map
+                        (\doll ->
+                            if doll.face == session.face then
+                                { doll | look = session.pawnSet }
+
+                            else
+                                doll
+                        )
+                        idle.dolls
+            }
 
 
 viewPage : Model -> ( String, String, Html Msg )
 viewPage model =
+    let
+        w =
+            pick model.session.lang
+
+        titled name =
+            name ++ w " · लूडो" " · Ludo"
+    in
     case model.page of
         Home page ->
-            ( "home", "Ludo", Html.map HomeMsg (Home.view model.session page) )
+            ( "home", w "लूडो" "Ludo", Html.map HomeMsg (Home.view model.session page) )
 
         Match page ->
-            ( "match", "Finding players · Ludo", Html.map MatchMsg (Match.view page) )
+            ( "match", titled (w "साथी ढूँढ रहे हैं" "Finding players"), Html.map MatchMsg (Match.view model.session page) )
 
         Room page ->
-            ( "room", "Room " ++ page.code ++ " · Ludo", Html.map RoomMsg (Room.view model.session page) )
+            ( "room", titled page.code, Html.map RoomMsg (Room.view model.session page) )
 
         History page ->
-            ( "history", "Past games · Ludo", Html.map HistoryMsg (History.view page) )
+            ( "history", titled (w "पुराने खेल" "Past games"), Html.map HistoryMsg (History.view model.session page) )
+
+        Treasure ->
+            ( "treasure", titled (w "ख़ज़ाना" "Treasure"), Html.map TreasureMsg (Treasure.view model.session) )
 
         Replay page ->
-            ( "replay", "Replay · Ludo", Html.map ReplayMsg (Replay.view model.session page) )
+            ( "replay", titled (w "खेल दोबारा" "Replay"), Html.map ReplayMsg (Replay.view model.session page) )
 
         NotFound ->
             ( "missing"
-            , "Not found · Ludo"
+            , titled (w "नहीं मिला" "Not found")
             , Html.main_ [ A.class "centre" ]
-                [ Ui.notice "Nothing here"
-                    [ Html.p [] [ text "That page does not exist." ]
-                    , Ui.linkButton { label = "Go to the start", class = "primary", href = "/" }
+                [ Ui.notice (w "यहाँ कुछ नहीं है" "Nothing here")
+                    [ Html.p [] [ text (w "यह पन्ना नहीं मिला।" "That page does not exist.") ]
+                    , Ui.linkButton { label = w "शुरुआत पर जाएँ" "Go to the start", class = "primary", href = "/" }
                     ]
                 ]
             )

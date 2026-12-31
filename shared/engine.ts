@@ -1,3 +1,5 @@
+import { PLAIN, type Style } from "./cast";
+
 /**
  * Pure Ludo rules. The server is the only place that runs these; clients
  * receive the resulting events and animate them.
@@ -51,11 +53,14 @@ export function colorsFor(players: number): Color[] {
   return ["red", "green", "yellow", "blue"];
 }
 
-export function newGame(players: number): Game {
+/** A short game has two pawns each, and the first is already out so nobody waits for a 6 to begin. */
+export const startingPawns = (each: number): number[] => (each === 2 ? [0, YARD] : [YARD, YARD, YARD, YARD]);
+
+export function newGame(players: number, each = 4): Game {
   const colors = colorsFor(players);
   return {
     colors,
-    pawns: colors.map(() => [YARD, YARD, YARD, YARD]),
+    pawns: colors.map(() => startingPawns(each)),
     turn: 0,
     phase: "roll",
     dice: 0,
@@ -133,6 +138,25 @@ export function captured(g: Game, seat: number, to: number): [number, number][] 
   return hits;
 }
 
+export interface Option {
+  pawn: number;
+  from: number;
+  to: number;
+  hits: [number, number][];
+  /** Lands where nobody can capture it. */
+  safe: boolean;
+}
+
+/** Every legal move and what it would do, so clients can explain the choice. */
+export function options(g: Game): Option[] {
+  return legalPawns(g).map((pawn) => {
+    const from = g.pawns[g.turn][pawn];
+    const to = target(from, g.dice)!;
+    const cell = trackCell(g.colors[g.turn], to);
+    return { pawn, from, to, hits: captured(g, g.turn, to), safe: cell === null || SAFE_CELLS.has(cell) };
+  });
+}
+
 export function move(g: Game, pawn: number): Ev[] {
   if (!legalPawns(g).includes(pawn)) return [];
   const seat = g.turn;
@@ -171,6 +195,19 @@ export function move(g: Game, pawn: number): Ev[] {
   return events;
 }
 
+/** Ends a game early, placing whoever is still playing by how far they have come. */
+export function conclude(g: Game): Ev[] {
+  const distance = (seat: number) => g.pawns[seat].reduce((sum, p) => sum + p, 0);
+  const rest = g.places.flatMap((p, i) => (p === 0 ? [i] : [])).sort((a, b) => distance(b) - distance(a));
+  const events: Ev[] = rest.map((seat) => {
+    g.places[seat] = Math.max(...g.places) + 1;
+    return ["f", seat, g.places[seat]];
+  });
+  g.phase = "over";
+  g.dice = 0;
+  return events;
+}
+
 /** How many opposing pawns could capture a pawn of `seat` standing at `progress` with one roll. */
 function threats(g: Game, seat: number, progress: number): number {
   const cell = trackCell(g.colors[seat], progress);
@@ -186,22 +223,20 @@ function threats(g: Game, seat: number, progress: number): number {
   return n;
 }
 
-/** The move a stand-in bot makes. */
-export function botPick(g: Game): number {
+/** The move a computer player makes. Stand-ins for absent players use the plain style. */
+export function botPick(g: Game, style: Style = PLAIN): number {
   const seat = g.turn;
   let best = -1;
   let bestScore = -Infinity;
-  for (const i of legalPawns(g)) {
-    const from = g.pawns[seat][i];
-    const to = target(from, g.dice)!;
-    let score = to / 10;
-    for (const [s, p] of captured(g, seat, to)) score += 40 + g.pawns[s][p];
-    if (to === HOME) score += 35;
-    if (from === YARD) score += 25;
-    if (from <= LAST_TRACK && to > LAST_TRACK) score += 20;
-    score += (threats(g, seat, from) - threats(g, seat, to)) * (6 + from / 5);
+  for (const { pawn, from, to, hits } of options(g)) {
+    let score = (to / 10) * style.lead;
+    for (const [s, p] of hits) score += (40 + g.pawns[s][p]) * style.capture;
+    if (to === HOME) score += 35 * style.home;
+    if (from === YARD) score += 25 * style.out;
+    if (from <= LAST_TRACK && to > LAST_TRACK) score += 20 * style.home;
+    score += (threats(g, seat, from) - threats(g, seat, to)) * (6 + from / 5) * style.safety;
     if (score > bestScore) {
-      best = i;
+      best = pawn;
       bestScore = score;
     }
   }

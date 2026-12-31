@@ -9,6 +9,7 @@ type Route
     | Match Int
     | Room String
     | History
+    | Treasure
     | Replay String
 
 
@@ -19,6 +20,7 @@ parser =
         , Parser.map Match (Parser.s "match" </> Parser.int)
         , Parser.map (String.toUpper >> Room) (Parser.s "r" </> Parser.string)
         , Parser.map History (Parser.s "history")
+        , Parser.map Treasure (Parser.s "treasure")
         , Parser.map (String.toUpper >> Replay) (Parser.s "g" </> Parser.string)
         ]
 
@@ -42,6 +44,9 @@ toString route =
 
         History ->
             "/history"
+
+        Treasure ->
+            "/treasure"
 
         Replay code ->
             "/g/" ++ code

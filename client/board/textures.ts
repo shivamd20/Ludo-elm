@@ -1,18 +1,26 @@
 import * as THREE from "three";
 import type { Color } from "../../shared/engine";
 import { CORNER, SLOT, TRACK } from "./layout";
+import type { DieSet } from "./looks";
 
-/** Stain colours, multiplied over the wood so the grain shows through. */
+/** Enamel colours of the pawns, the dolls' clothes and everything else that says whose is whose. */
 export const STAIN: Record<Color, string> = {
-  red: "#cf3527",
-  green: "#2f8f4e",
-  yellow: "#f2b01e",
-  blue: "#2a67b8",
+  red: "#c8202f",
+  green: "#12854a",
+  yellow: "#f2a90f",
+  blue: "#1f5fc4",
 };
 
-/** Multiplying over yellow maple dulls blue, so the board uses a stronger stain. */
-const BOARD_STAIN: Record<Color, string> = { ...STAIN, blue: "#2c78e8" };
-const ARROW: Record<Color, string> = { ...STAIN, yellow: "#c58300" };
+/** Coloured stone set into the marble. */
+const STONE: Record<Color, [string, string]> = {
+  red: ["#86091a", "#b81c2a"],
+  green: ["#054528", "#0f7443"],
+  yellow: ["#c87504", "#eba01a"],
+  blue: ["#0b2f7c", "#1d56b8"],
+};
+const ARROW: Record<Color, string> = { ...STAIN, yellow: "#c07a00" };
+const GOLD = "#b98a2f";
+const GOLD_LIGHT = "#f0d48a";
 
 type RGB = [number, number, number];
 
@@ -80,27 +88,139 @@ function texture(canvas: HTMLCanvasElement, srgb = true): THREE.CanvasTexture {
   return t;
 }
 
+/** White marble with soft grey and honey veins. */
+function marble(size: number, seed: number): Float32Array {
+  const noise = noise2(seed);
+  const out = new Float32Array(size * size);
+  for (let y = 0; y < size; y++) {
+    for (let x = 0; x < size; x++) {
+      const u = (x / size) * 5;
+      const v = (y / size) * 5;
+      const warp = noise(u * 1.3, v * 1.3) * 2.4 + noise(u * 4, v * 4) * 0.7;
+      const vein = Math.abs(Math.sin((u * 0.8 + v * 1.1 + warp) * 1.9));
+      const cloud = noise(u * 2.2 + 40, v * 2.2);
+      out[y * size + x] = Math.min(1, 0.45 * Math.min(1, vein * 3.2) + 0.35 + cloud * 0.25);
+    }
+  }
+  return out;
+}
+
 export interface Textures {
   board: THREE.Texture;
   boardBump: THREE.Texture;
   frame: THREE.Texture;
-  table: THREE.Texture;
+  floor: THREE.Texture;
+  rug: THREE.Texture;
 }
 
 export function makeTextures(resolution: number): Textures {
   const size = 768;
-  const figure = grain(size, 11, 9);
-  const maple = tint(figure, size, [196, 146, 88], [243, 212, 160]);
-  const walnut = tint(figure, size, [50, 27, 16], [122, 72, 42]);
-  const table = tint(grain(size, 47, 3), size, [30, 19, 14], [52, 34, 25]);
+  const white = tint(marble(size, 23), size, [196, 180, 160], [255, 250, 240]);
+  const stone = tint(marble(size, 71), size, [120, 120, 120], [255, 255, 255]);
+  const rosewood = tint(grain(size, 11, 9), size, [38, 12, 10], [104, 40, 26]);
 
-  // Plank seams on the table.
-  const t = table.getContext("2d")!;
-  t.fillStyle = "rgba(8,4,2,.75)";
-  for (let i = 0; i < 4; i++) t.fillRect(0, (i * size) / 4, size, 3);
+  const { board, bump } = drawBoard(white, stone, resolution);
+  return {
+    board: texture(board),
+    boardBump: texture(bump, false),
+    frame: texture(rosewood),
+    floor: texture(drawFloor(stone)),
+    rug: texture(drawRug(resolution)),
+  };
+}
 
-  const { board, bump } = drawBoard(maple, walnut, resolution);
-  return { board: texture(board), boardBump: texture(bump, false), frame: texture(walnut), table: texture(table) };
+function lotus(ctx: CanvasRenderingContext2D, x: number, y: number, r: number, petals: number, width = 0.36) {
+  ctx.beginPath();
+  for (let i = 0; i < petals; i++) {
+    const a = (i / petals) * Math.PI * 2 - Math.PI / 2;
+    const half = (Math.PI / petals) * (width / 0.36);
+    const at = (angle: number, d: number) => [x + Math.cos(angle) * d, y + Math.sin(angle) * d] as const;
+    ctx.moveTo(x, y);
+    ctx.quadraticCurveTo(...at(a - half, r * 0.72), ...at(a, r));
+    ctx.quadraticCurveTo(...at(a + half, r * 0.72), x, y);
+  }
+}
+
+/** Sandstone slabs with an eight-pointed inlay, one repeat. */
+function drawFloor(stone: HTMLCanvasElement): HTMLCanvasElement {
+  const px = 512;
+  const c = document.createElement("canvas");
+  c.width = c.height = px;
+  const ctx = c.getContext("2d")!;
+  ctx.fillStyle = "#6e2b22";
+  ctx.fillRect(0, 0, px, px);
+  const h = px / 2;
+  const eight = (r: number, fill: string) => {
+    ctx.fillStyle = fill;
+    for (const turn of [0, Math.PI / 4]) {
+      ctx.save();
+      ctx.translate(h, h);
+      ctx.rotate(turn);
+      ctx.fillRect(-r, -r, r * 2, r * 2);
+      ctx.restore();
+    }
+  };
+  eight(h * 0.62, "#c69664");
+  eight(h * 0.57, "#4c1a18");
+  eight(h * 0.3, "#c69664");
+  eight(h * 0.26, "#7d352a");
+  ctx.fillStyle = "#c69664";
+  for (const [x, y] of [[0, 0], [px, 0], [0, px], [px, px]]) {
+    ctx.beginPath();
+    ctx.arc(x, y, h * 0.2, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  ctx.globalCompositeOperation = "multiply";
+  ctx.drawImage(stone, 0, 0, px, px);
+  return c;
+}
+
+/** The carpet under the board: indigo field, marigold and rose borders. */
+function drawRug(px: number): HTMLCanvasElement {
+  const c = document.createElement("canvas");
+  c.width = c.height = px;
+  const ctx = c.getContext("2d")!;
+  ctx.scale(px / 100, px / 100);
+  const frame = (inset: number, colour: string) => {
+    ctx.fillStyle = colour;
+    ctx.fillRect(inset, inset, 100 - inset * 2, 100 - inset * 2);
+  };
+  frame(0, "#e2b04c");
+  frame(0.9, "#5c0d1f");
+  frame(9, "#e2b04c");
+  frame(9.8, "#0f2c47");
+  frame(12.6, "#e2b04c");
+  frame(13.2, "#43101f");
+  // Flowers along the wide border, buds along the narrow one.
+  const along = (d: number, n: number, draw: (x: number, y: number, i: number) => void) => {
+    for (let i = 0; i < n; i++) {
+      const t = d + ((100 - d * 2) * i) / n;
+      draw(t, d, i);
+      draw(100 - d, t, i);
+      draw(100 - t, 100 - d, i);
+      draw(d, 100 - t, i);
+    }
+  };
+  along(5, 14, (x, y, i) => {
+    ctx.fillStyle = i % 2 ? "#f3c86a" : "#e8806c";
+    lotus(ctx, x, y, 2.9, 8);
+    ctx.fill();
+    ctx.fillStyle = "#5c0d1f";
+    ctx.beginPath();
+    ctx.arc(x, y, 0.8, 0, Math.PI * 2);
+    ctx.fill();
+  });
+  along(11.2, 40, (x, y, i) => {
+    ctx.fillStyle = i % 2 ? "#f3c86a" : "#f4e4c4";
+    ctx.beginPath();
+    ctx.arc(x, y, 0.55, 0, Math.PI * 2);
+    ctx.fill();
+  });
+  // Woven threads.
+  ctx.globalAlpha = 0.09;
+  ctx.fillStyle = "#000";
+  for (let i = 0; i < 100; i += 0.5) ctx.fillRect(0, i, 100, 0.2);
+  return c;
 }
 
 function star(ctx: CanvasRenderingContext2D, x: number, y: number, r: number) {
@@ -113,7 +233,7 @@ function star(ctx: CanvasRenderingContext2D, x: number, y: number, r: number) {
   ctx.closePath();
 }
 
-function drawBoard(maple: HTMLCanvasElement, walnut: HTMLCanvasElement, px: number) {
+function drawBoard(white: HTMLCanvasElement, stone: HTMLCanvasElement, px: number) {
   const make = () => {
     const c = document.createElement("canvas");
     c.width = c.height = px;
@@ -123,44 +243,51 @@ function drawBoard(maple: HTMLCanvasElement, walnut: HTMLCanvasElement, px: numb
   };
   const [board, ctx] = make();
   const [bump, bctx] = make();
+  type Path = (c: CanvasRenderingContext2D) => void;
 
-  ctx.drawImage(maple, 0, 0, 15, 15);
-  bctx.fillStyle = "#b4b4b4";
+  ctx.drawImage(white, 0, 0, 15, 15);
+  bctx.fillStyle = "#808080";
   bctx.fillRect(0, 0, 15, 15);
 
-  const stain = (color: string, path: (c: CanvasRenderingContext2D) => void, alpha = 1) => {
+  /** Coloured stone cut to shape, with the marble's veins showing through. */
+  const inlay = (color: Color, path: Path, box: [number, number, number, number]) => {
+    const [x, y, w, h] = box;
     ctx.save();
-    ctx.globalCompositeOperation = "multiply";
-    ctx.globalAlpha = alpha;
-    ctx.fillStyle = color;
     ctx.beginPath();
     path(ctx);
-    ctx.fill();
+    ctx.clip();
+    const g = ctx.createLinearGradient(x, y, x + w, y + h);
+    g.addColorStop(0, STONE[color][1]);
+    g.addColorStop(1, STONE[color][0]);
+    ctx.fillStyle = g;
+    ctx.fillRect(x, y, w, h);
+    ctx.globalCompositeOperation = "soft-light";
+    ctx.globalAlpha = 0.45;
+    ctx.drawImage(stone, x - 1, y - 1, 9, 9);
     ctx.restore();
   };
-  /** A routed groove: dark line on the wood, dip in the bump map. */
-  const groove = (path: (c: CanvasRenderingContext2D) => void, width = 0.045) => {
-    for (const [c, style] of [[ctx, "rgba(48,24,10,.8)"], [bctx, "#303030"]] as const) {
+  /** Brass wire hammered into the stone. */
+  const wire = (path: Path, width = 0.05) => {
+    for (const [c, style, w] of [
+      [ctx, "rgba(70,38,8,.55)", width * 1.7],
+      [ctx, GOLD, width],
+      [ctx, GOLD_LIGHT, width * 0.35],
+      [bctx, "#d0d0d0", width],
+    ] as const) {
       c.strokeStyle = style;
-      c.lineWidth = width;
+      c.lineWidth = w;
       c.lineJoin = "round";
       c.beginPath();
       path(c);
       c.stroke();
     }
   };
-  const inlay = (path: (c: CanvasRenderingContext2D) => void) => {
-    ctx.save();
-    ctx.beginPath();
+  const gold = (path: Path) => {
+    ctx.fillStyle = GOLD_LIGHT;
     path(ctx);
-    ctx.clip();
-    // Offset from the board's own grain so the inlay reads as a separate piece.
-    ctx.drawImage(maple, -3, -2, 19, 19);
-    ctx.restore();
+    ctx.fill();
   };
 
-  // Track squares and home columns.
-  for (const [c, r] of TRACK) groove((g) => g.rect(c, r, 1, 1));
   const colours = Object.keys(CORNER) as Color[];
   const column: Record<Color, (i: number) => [number, number]> = {
     red: (i) => [i, 7],
@@ -171,14 +298,9 @@ function drawBoard(maple: HTMLCanvasElement, walnut: HTMLCanvasElement, px: numb
   const start: Record<Color, [number, number]> = { red: [1, 6], green: [8, 1], yellow: [13, 8], blue: [6, 13] };
 
   for (const color of colours) {
-    for (let i = 1; i <= 5; i++) {
-      const [c, r] = column[color](i);
-      stain(BOARD_STAIN[color], (g) => g.rect(c, r, 1, 1));
-      groove((g) => g.rect(c, r, 1, 1));
+    for (const [c, r] of [1, 2, 3, 4, 5].map((i) => column[color](i)).concat([start[color]])) {
+      inlay(color, (g) => g.rect(c, r, 1, 1), [c, r, 1, 1]);
     }
-    const [sc, sr] = start[color];
-    stain(BOARD_STAIN[color], (g) => g.rect(sc, sr, 1, 1));
-    groove((g) => g.rect(sc, sr, 1, 1));
 
     // Arrow on the square where the colour turns for home.
     const [ec, er] = column[color](0);
@@ -187,56 +309,60 @@ function drawBoard(maple: HTMLCanvasElement, walnut: HTMLCanvasElement, px: numb
     ctx.rotate({ red: 0, green: Math.PI / 2, yellow: Math.PI, blue: -Math.PI / 2 }[color]);
     ctx.fillStyle = ARROW[color];
     ctx.beginPath();
-    ctx.moveTo(-0.28, -0.09);
-    ctx.lineTo(0.02, -0.09);
-    ctx.lineTo(0.02, -0.26);
-    ctx.lineTo(0.32, 0);
-    ctx.lineTo(0.02, 0.26);
-    ctx.lineTo(0.02, 0.09);
-    ctx.lineTo(-0.28, 0.09);
+    ctx.moveTo(-0.3, -0.1);
+    ctx.lineTo(0.02, -0.1);
+    ctx.lineTo(0.02, -0.28);
+    ctx.lineTo(0.35, 0);
+    ctx.lineTo(0.02, 0.28);
+    ctx.lineTo(0.02, 0.1);
+    ctx.lineTo(-0.3, 0.1);
     ctx.fill();
     ctx.restore();
 
-    // Yard: stained panel, maple inlay, four turned dishes.
+    // Yard: a panel of coloured stone round a marble court with four seats.
     const x = CORNER[color][0] < 0 ? 0 : 9;
     const y = CORNER[color][1] < 0 ? 0 : 9;
-    stain(BOARD_STAIN[color], (g) => g.rect(x, y, 6, 6));
-    groove((g) => g.rect(x, y, 6, 6), 0.07);
-    inlay((g) => g.roundRect(x + 0.8, y + 0.8, 4.4, 4.4, 1.1));
-    groove((g) => g.roundRect(x + 0.8, y + 0.8, 4.4, 4.4, 1.1), 0.07);
+    inlay(color, (g) => g.rect(x, y, 6, 6), [x, y, 6, 6]);
+    wire((g) => g.rect(x + 0.2, y + 0.2, 5.6, 5.6), 0.045);
+    for (const [cx, cy] of [[0.62, 0.62], [5.38, 0.62], [0.62, 5.38], [5.38, 5.38]]) gold((g) => lotus(g, x + cx, y + cy, 0.3, 8));
+    const court: Path = (g) => g.roundRect(x + 0.85, y + 0.85, 4.3, 4.3, 1.1);
+    ctx.save();
+    ctx.beginPath();
+    court(ctx);
+    ctx.clip();
+    ctx.drawImage(white, x - 2, y - 3, 12, 12);
+    ctx.globalAlpha = 0.16;
+    ctx.fillStyle = STONE[color][0];
+    lotus(ctx, x + 3, y + 3, 2.1, 16);
+    ctx.fill();
+    ctx.restore();
+    wire(court, 0.08);
     for (const dx of [-SLOT, SLOT]) {
       for (const dy of [-SLOT, SLOT]) {
         const cx = x + 3 + dx;
         const cy = y + 3 + dy;
-        stain(BOARD_STAIN[color], (g) => g.arc(cx, cy, 0.52, 0, Math.PI * 2));
-        groove((g) => g.arc(cx, cy, 0.52, 0, Math.PI * 2), 0.06);
-        const dish = bctx.createRadialGradient(cx, cy, 0, cx, cy, 0.5);
-        dish.addColorStop(0, "#5a5a5a");
-        dish.addColorStop(0.8, "#6c6c6c");
-        dish.addColorStop(1, "#a8a8a8");
-        bctx.fillStyle = dish;
-        bctx.beginPath();
-        bctx.arc(cx, cy, 0.5, 0, Math.PI * 2);
-        bctx.fill();
+        const seat: Path = (g) => g.arc(cx, cy, 0.52, 0, Math.PI * 2);
+        inlay(color, seat, [cx - 0.55, cy - 0.55, 1.1, 1.1]);
+        wire(seat, 0.06);
       }
     }
   }
 
-  // Safe squares carry a star: pale on the stained start squares, walnut elsewhere.
-  for (const [c, r] of Object.values(start)) {
-    ctx.fillStyle = "rgba(255,240,212,.92)";
-    star(ctx, c + 0.5, r + 0.52, 0.33);
-    ctx.fill();
-  }
+  for (const [c, r] of TRACK) wire((g) => g.rect(c, r, 1, 1));
+  for (const color of colours) for (let i = 1; i <= 5; i++) wire((g) => g.rect(...column[color](i), 1, 1));
+
+  // Safe squares carry a star: gold on the coloured start squares, dark stone elsewhere.
+  for (const [c, r] of Object.values(start)) gold((g) => star(g, c + 0.5, r + 0.52, 0.36));
   for (const [c, r] of [[6, 2], [12, 6], [8, 12], [2, 8]]) {
-    ctx.save();
-    star(ctx, c + 0.5, r + 0.52, 0.35);
-    ctx.clip();
-    ctx.drawImage(walnut, 0, 0, 15, 15);
-    ctx.restore();
+    ctx.fillStyle = "#4a2413";
+    star(ctx, c + 0.5, r + 0.52, 0.38);
+    ctx.fill();
+    ctx.strokeStyle = GOLD;
+    ctx.lineWidth = 0.04;
+    ctx.stroke();
   }
 
-  // Centre triangles.
+  // Centre: four triangles meeting under a golden lotus.
   const tri: Record<Color, [number, number][]> = {
     red: [[6, 6], [6, 9]],
     green: [[6, 6], [9, 6]],
@@ -244,22 +370,34 @@ function drawBoard(maple: HTMLCanvasElement, walnut: HTMLCanvasElement, px: numb
     blue: [[6, 9], [9, 9]],
   };
   for (const color of colours) {
-    const path = (g: CanvasRenderingContext2D) => {
+    const path: Path = (g) => {
       const [a, b] = tri[color];
       g.moveTo(...a);
       g.lineTo(...b);
       g.lineTo(7.5, 7.5);
       g.closePath();
     };
-    stain(BOARD_STAIN[color], path);
-    groove(path, 0.06);
+    inlay(color, path, [6, 6, 3, 3]);
+    wire(path, 0.06);
   }
+  gold((g) => lotus(g, 7.5, 7.5, 0.62, 12));
+  ctx.fillStyle = "#8c1d2c";
+  ctx.beginPath();
+  ctx.arc(7.5, 7.5, 0.16, 0, Math.PI * 2);
+  ctx.fill();
   return { board, bump };
 }
 
-/** One face of the die: ivory with drilled pips. */
-export function dieFace(value: number): { map: THREE.Texture; bump: THREE.Texture } {
+const DIE_COLOURS: Record<DieSet, { body: string; pip: string; one: string }> = {
+  ivory: { body: "#fbf1dd", pip: "#24160f", one: "#b3261b" },
+  chandan: { body: "#c98b4e", pip: "#fff1d6", one: "#fff1d6" },
+  ebony: { body: "#221614", pip: "#f2c75c", one: "#f2c75c" },
+};
+
+/** One face of the die, with drilled pips. */
+export function dieFace(value: number, set: DieSet): { map: THREE.Texture; bump: THREE.Texture } {
   const size = 256;
+  const colours = DIE_COLOURS[set];
   const draw = (bg: string, fill: (ctx: CanvasRenderingContext2D, x: number, y: number, r: number) => void) => {
     const c = document.createElement("canvas");
     c.width = c.height = size;
@@ -285,7 +423,7 @@ export function dieFace(value: number): { map: THREE.Texture; bump: THREE.Textur
     ctx.fill();
   };
   return {
-    map: texture(draw("#fbf1dd", dot(value === 1 ? "#b3261b" : "#24160f"))),
+    map: texture(draw(colours.body, dot(value === 1 ? colours.one : colours.pip))),
     bump: texture(draw("#ffffff", dot("#202020")), false),
   };
 }

@@ -10,6 +10,7 @@ import Session exposing (Session)
 import Task
 import Time
 import Ui exposing (Icon(..))
+import Words exposing (pick)
 
 
 type Tab
@@ -130,98 +131,111 @@ append new listing =
     Loaded { games = old ++ new, more = List.length new == pageSize }
 
 
-view : Model -> Html Msg
-view model =
+view : Session -> Model -> Html Msg
+view session model =
+    let
+        w =
+            pick session.lang
+    in
     Html.main_ [ A.class "page" ]
         [ Html.header [ A.class "page-top" ]
-            [ Html.a [ A.class "icon-button", A.href (Route.toString Route.Home), A.attribute "aria-label" "Back to start" ] [ Ui.icon Back ]
-            , Html.h1 [] [ text "Past games" ]
+            [ Html.a [ A.class "icon-button", A.href (Route.toString Route.Home), A.attribute "aria-label" (w "शुरुआत पर जाएँ" "Back to start") ] [ Ui.icon Back ]
+            , Html.h1 [] [ text (w "पुराने खेल" "Past games") ]
             ]
         , Ui.segmented
-            { label = "Whose games"
-            , options = [ ( Mine, "Mine" ), ( Everyone, "Everyone" ) ]
+            { label = w "किसके खेल" "Whose games"
+            , options = [ ( Mine, w "मेरे" "Mine" ), ( Everyone, w "सबके" "Everyone" ) ]
             , selected = model.tab
             , onSelect = PickedTab
             }
         , case ( model.tab, model.stats ) of
             ( Mine, Just stats ) ->
                 if stats.played > 0 then
-                    viewStats stats
+                    viewStats session stats
 
                 else
                     text ""
 
             _ ->
                 text ""
-        , viewListing model
+        , viewListing session model
         ]
 
 
-viewStats : Stats -> Html msg
-viewStats stats =
+viewStats : Session -> Stats -> Html msg
+viewStats session stats =
     let
+        w =
+            pick session.lang
+
         stat value label =
             Html.div [] [ Html.dt [] [ text label ], Html.dd [] [ text (String.fromInt value) ] ]
     in
     Html.dl [ A.class "stats" ]
-        [ stat stats.played "Played"
-        , stat stats.won "Won"
-        , stat stats.captures "Captures"
+        [ stat stats.played (w "खेले" "Played")
+        , stat stats.won (w "जीते" "Won")
+        , stat stats.captures (w "मोहरे काटे" "Captures")
         ]
 
 
-viewListing : Model -> Html Msg
-viewListing model =
+viewListing : Session -> Model -> Html Msg
+viewListing session model =
     let
+        w =
+            pick session.lang
+
         rows games =
-            Html.ul [ A.class "games" ] (List.map (viewGame model) games)
+            Html.ul [ A.class "games" ] (List.map (viewGame session model) games)
     in
     case current model of
         Failed ->
-            Ui.notice "Could not load games"
-                [ Ui.button { label = "Try again", class = "primary", onPress = Just PressedRetry } ]
+            Ui.notice (w "खेल नहीं दिख पाए" "Could not load games")
+                [ Ui.button { label = w "फिर कोशिश करें" "Try again", class = "primary", onPress = Just PressedRetry } ]
 
         Loading [] ->
-            Html.p [ A.class "hint" ] [ text "Loading games…" ]
+            Html.p [ A.class "hint" ] [ text (w "खेल आ रहे हैं…" "Loading games…") ]
 
         Loading games ->
-            Html.div [] [ rows games, Html.p [ A.class "hint" ] [ text "Loading more…" ] ]
+            Html.div [] [ rows games, Html.p [ A.class "hint" ] [ text (w "और आ रहे हैं…" "Loading more…") ] ]
 
         Loaded { games, more } ->
             if List.isEmpty games then
                 Ui.notice
                     (if model.tab == Mine then
-                        "You have not finished a game yet"
+                        w "अभी तक आपका कोई खेल पूरा नहीं हुआ" "You have not finished a game yet"
 
                      else
-                        "No games finished yet"
+                        w "अभी तक कोई खेल पूरा नहीं हुआ" "No games finished yet"
                     )
                     [ Html.p []
                         [ text
                             (if model.tab == Mine then
-                                "Games you play in this browser are kept here, each with a full replay."
+                                w "इस फ़ोन पर खेला हर खेल यहाँ रहेगा। उसे दोबारा देख भी सकेंगे।" "Games you play on this phone are kept here, each with a full replay."
 
                              else
-                                "Be the first. Finished games show up here for everyone."
+                                w "लोगों के आपसी खेल यहाँ सबको दिखेंगे।" "Games between people show up here for everyone."
                             )
                         ]
-                    , Ui.linkButton { label = "Start a game", class = "primary", href = Route.toString Route.Home }
+                    , Ui.linkButton { label = w "खेल शुरू करें" "Start a game", class = "primary", href = Route.toString Route.Home }
                     ]
 
             else
                 Html.div []
                     [ rows games
                     , if more then
-                        Ui.button { label = "Show older games", class = "secondary", onPress = Just PressedMore }
+                        Ui.button { label = w "और पुराने खेल" "Show older games", class = "secondary", onPress = Just PressedMore }
 
                       else
                         text ""
                     ]
 
 
-viewGame : Model -> Game -> Html Msg
-viewGame model game =
+viewGame : Session -> Model -> Game -> Html Msg
+viewGame session model game =
     let
+        w =
+            pick session.lang
+
         me =
             game.players |> List.filter .you |> List.head
 
@@ -238,54 +252,54 @@ viewGame model game =
 
         headline =
             if game.abandoned then
-                "Abandoned"
+                w "अधूरा रहा" "Abandoned"
 
             else
                 case ( model.tab, me ) of
                     ( Mine, Just player ) ->
                         if player.place == 1 then
-                            "You won"
+                            w "आपकी जीत हुई" "You won"
 
                         else
-                            "You came " ++ Game.ordinal player.place
+                            w "आपका स्थान: " "You came " ++ Words.ordinal session.lang player.place
 
                     _ ->
-                        (players |> List.head |> Maybe.map .name |> Maybe.withDefault "Someone") ++ " won"
+                        (players |> List.head |> Maybe.map (Game.nameOf session.lang) |> Maybe.withDefault "") ++ w " की जीत हुई" " won"
     in
     Html.li []
         [ Html.a [ A.class "panel game-row", A.href (Route.toString (Route.Replay game.code)) ]
             [ Html.div [ A.class "game-head" ]
                 [ Html.strong [] [ text headline ]
-                , Html.small [] [ text (Ui.ago model.now game.endedAt) ]
+                , Html.small [] [ text (Ui.ago session.lang model.now game.endedAt) ]
                 ]
-            , Html.div [ A.class "game-players" ] (List.map viewPlayer players)
+            , Html.div [ A.class "game-players" ] (List.map (viewPlayer session) players)
             , Html.small [ A.class "game-foot" ]
                 [ text
-                    (Ui.duration (game.endedAt - game.startedAt)
+                    (Ui.duration session.lang (game.endedAt - game.startedAt)
                         ++ ", "
                         ++ String.fromInt game.rolls
-                        ++ " rolls"
+                        ++ w " बार पासा" " rolls"
                         ++ (if game.quick then
-                                ", quick match"
+                                w ", ऑनलाइन" ", online"
 
                             else
                                 ""
                            )
                     )
-                , Html.span [ A.class "watch" ] [ text "Watch replay" ]
+                , Html.span [ A.class "watch" ] [ text (w "दोबारा देखें" "Watch again") ]
                 ]
             ]
         ]
 
 
-viewPlayer : Player -> Html msg
-viewPlayer player =
+viewPlayer : Session -> Player -> Html msg
+viewPlayer session player =
     Html.span [ A.classList [ ( "me", player.you ) ] ]
         [ Ui.pawn (Just player.color)
         , text
-            (player.name
-                ++ (if player.bot then
-                        " (bot)"
+            (Game.nameOf session.lang player
+                ++ (if player.bot && not player.computer then
+                        pick session.lang " (कंप्यूटर)" " (computer)"
 
                     else
                         ""

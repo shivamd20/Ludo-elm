@@ -1,5 +1,6 @@
 import type { Env } from "./env";
-import type { NewSeat } from "./room";
+import { isFace, isPawnSet } from "../shared/cast";
+import type { NewRoom, NewSeat } from "./room";
 
 /** No I, L, O, 0 or 1: codes get read aloud and typed on phones. */
 const ALPHABET = "ABCDEFGHJKMNPQRSTUVWXYZ23456789";
@@ -30,15 +31,23 @@ export function cleanName(name: unknown): string {
   return [...cleaned].slice(0, 16).join("") || "Player";
 }
 
-export async function createRoom(
-  env: Env,
-  kind: "private" | "quick",
-  size: number,
-  seats: NewSeat[] = [],
-): Promise<string> {
+/** Reads what a client says about its player. */
+export const newSeat = (pid: string, msg: Record<string, unknown>): NewSeat => ({
+  pid,
+  name: cleanName(msg.name),
+  face: isFace(msg.face) ? msg.face : "dadaji",
+  look: isPawnSet(msg.look) ? msg.look : "classic",
+});
+
+export const isSize = (n: unknown): n is number => n === 2 || n === 3 || n === 4;
+
+/** Pawns per player: 2 for a short game, otherwise the classic 4. */
+export const pawnsEach = (n: unknown): 2 | 4 => (n === 2 ? 2 : 4);
+
+export async function createRoom(env: Env, room: NewRoom): Promise<string> {
   for (let attempt = 0; attempt < 5; attempt++) {
     const code = Array.from({ length: 6 }, () => ALPHABET[randomInt(ALPHABET.length)]).join("");
-    if (await env.ROOMS.getByName(code).create(code, kind, size, seats)) return code;
+    if (await env.ROOMS.getByName(code).create(code, room)) return code;
   }
   throw new Error("could not allocate a room code");
 }

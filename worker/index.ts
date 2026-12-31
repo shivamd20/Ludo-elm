@@ -1,5 +1,5 @@
 import { archive, matchmaker, type Env } from "./env";
-import { CODE_PATTERN, createRoom, playerId } from "./identity";
+import { CODE_PATTERN, createRoom, isSize, pawnsEach, playerId } from "./identity";
 
 export { Archive } from "./archive";
 export { Matchmaker } from "./matchmaker";
@@ -21,17 +21,18 @@ async function api(request: Request, env: Env, url: URL): Promise<Response> {
       if (code) return notFound();
       const { success } = await env.CREATE_LIMIT.limit({ key: request.headers.get("CF-Connecting-IP") ?? "local" });
       if (!success) return json({ error: "too many rooms, try again in a minute" }, 429);
-      const body = (await request.json().catch(() => null)) as { size?: unknown } | null;
-      const size = Number(body?.size);
-      if (![2, 3, 4].includes(size)) return json({ error: "size must be 2, 3 or 4" }, 400);
-      return json({ code: await createRoom(env, "private", size) }, 201);
+      const body = (await request.json().catch(() => null)) as { size?: unknown; pawns?: unknown; solo?: unknown } | null;
+      const size = body?.size;
+      if (!isSize(size)) return json({ error: "size must be 2, 3 or 4" }, 400);
+      return json({ code: await createRoom(env, { kind: body?.solo === true ? "solo" : "private", size, each: pawnsEach(body?.pawns) }) }, 201);
     }
 
     case "GET rooms": {
       if (!code) return notFound();
       const room = env.ROOMS.getByName(code);
       if (action === "ws") return room.fetch(request);
-      return (await room.exists()) ? json({ code }) : notFound();
+      const about = await room.about();
+      return about ? json({ code, ...about }) : notFound();
     }
 
     case "GET match":
