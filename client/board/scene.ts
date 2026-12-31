@@ -51,7 +51,7 @@ export class BoardScene {
   private die = makeDie();
   private yardGlow: THREE.Mesh<THREE.BufferGeometry, THREE.MeshBasicMaterial>;
   private pawnGeo = pawnGeometry();
-  private ringGeo = new THREE.RingGeometry(0.45, 0.56, 40).rotateX(-Math.PI / 2);
+  private ringGeo = new THREE.RingGeometry(0.45, 0.6, 40).rotateX(-Math.PI / 2);
   private pawns: Pawn[][] = [];
   private confetti: Confetti[] = [];
   private tweens = new Set<Tween>();
@@ -444,7 +444,7 @@ export class BoardScene {
     mesh.castShadow = mesh.receiveShadow = true;
     const ring = new THREE.Mesh(
       this.ringGeo,
-      new THREE.MeshBasicMaterial({ color: GOLD, transparent: true, depthWrite: false }),
+      new THREE.MeshBasicMaterial({ color: 0xffffff, transparent: true, depthWrite: false }),
     );
     ring.visible = false;
     this.scene.add(mesh, ring);
