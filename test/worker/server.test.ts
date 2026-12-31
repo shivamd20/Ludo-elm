@@ -68,11 +68,11 @@ async function newRoom(size = 2): Promise<string> {
   return ((await res.json()) as { code: string }).code;
 }
 
-const room = (code: string) => env.ROOMS.getByName(code) as unknown as DurableObjectStub;
+const room = (code: string) => env.ROOMS.getByName(code) as any;
 
 /** Makes the pending timeout due now and runs it. */
 async function forceAlarm(code: string) {
-  await runInDurableObject(room(code), (instance: any) => { instance.state.deadline = 1; });
+  await (runInDurableObject as any)(room(code), (instance: any) => { instance.state.deadline = 1; });
   await runDurableObjectAlarm(room(code));
 }
 
