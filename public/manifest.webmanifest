@@ -1,0 +1,12 @@
+{
+  "name": "Ludo",
+  "short_name": "Ludo",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#1c100b",
+  "theme_color": "#1c100b",
+  "icons": [
+    { "src": "/icon.svg", "type": "image/svg+xml", "sizes": "any" },
+    { "src": "/icon-512.png", "type": "image/png", "sizes": "512x512" }
+  ]
+}
